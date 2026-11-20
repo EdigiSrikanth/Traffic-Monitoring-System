@@ -1,0 +1,62 @@
+# Data plane (always):            docker compose up -d timescaledb redis
+# Containerised app (optional):   docker compose --profile app up -d --build app
+# Monitoring (optional):          docker compose --profile monitoring up -d
+# Host ports avoid the Postgres/Redis/MediaMTX/Grafana already on this box.
+name: traffic-ai
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: traffic
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:5442:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d traffic"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+  redis:
+    image: redis:7.2-alpine            # or valkey/valkey for a BSD-licensed build
+    ports: ["127.0.0.1:6392:6379"]
+    restart: unless-stopped
+
+  app:
+    profiles: ["app"]
+    build: { context: ., dockerfile: docker/app.Dockerfile }
+    environment:
+      DATABASE_URL: postgresql://postgres:${DB_PASSWORD}@timescaledb:5432/traffic
+      REDIS_URL: redis://redis:6379/0
+      API_KEY: ${API_KEY:-}
+      MAX_PARALLEL_JOBS: ${MAX_PARALLEL_JOBS:-1}
+      DEFAULT_WEIGHTS: ${DEFAULT_WEIGHTS:-weights/yolo26x_traffic.pt}
+    volumes:
+      - ./weights:/app/weights:ro
+      - ./media:/app/media
+      - ./out:/app/out
+      - ./samples:/app/samples:ro
+    ports: ["18610:8610"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+    depends_on:
+      timescaledb: { condition: service_healthy }
+      redis: { condition: service_started }
+    restart: unless-stopped
+
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:latest
+    volumes: ["./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:19090:9090"]
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:latest
+    ports: ["127.0.0.1:13000:3000"]
+    depends_on: [prometheus]
+volumes:
+  dbdata: {}

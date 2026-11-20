@@ -1,0 +1,51 @@
+# Template for a fixed CCTV camera (spec section 5). Replace every coordinate
+# with values from tools/calibrate.py on a frame of YOUR camera.
+id: junction_01
+name: "Junction 01, approach A"
+# start_time: 2026-11-17T08:00:00+05:30   # wall-clock time of frame 0 (else file metadata / now)
+source:
+  type: file                  # file | rtsp
+  uri: samples/junction_01.mp4
+  fps_override: null
+model:
+  weights: weights/yolo26x_traffic.pt     # or weights/best_960_b4.engine after tools/export_engine.py
+  imgsz: 960
+  conf_default: 0.30
+  conf_per_class: {motorcycle: 0.25, auto_rickshaw: 0.25, bicycle: 0.25}
+  classes: [car, lcv, bus, truck, motorcycle, auto_rickshaw, bicycle, person]
+tracker:
+  type: bytetrack             # bytetrack | botsort
+  lost_track_seconds: 1.5
+lines:
+  - id: stopline_a
+    points: [[312, 640], [1580, 655]]
+    in_direction_label: "northbound"
+    out_direction_label: "southbound"
+    forbidden_direction: out  # wrong-way events (optional)
+    capacity_vph: 3600        # PCU/h, for v/c and LOS (optional)
+zones:
+  - id: approach_a
+    kind: carriageway         # generic | arm | carriageway | crossing | stop_allowed
+    polygon: [[300, 400], [1600, 410], [1700, 900], [200, 890]]
+    length_m: 60
+    stop_line: stopline_a     # queue length measured from this line
+calibration:
+  image_points: [[540, 420], [1380, 425], [1820, 1000], [120, 990]]   # TL, TR, BR, BL on the road
+  world_size_m: [10.5, 45.0]                                          # measured width x length
+speed:
+  window_s: 1.0
+  min_track_s: 0.5
+  limit_kmh: 60
+  tolerance_kmh: 5
+daynight:
+  roi: approach_a
+  night_below: 60
+  day_above: 80
+  hold_s: 30
+  night: {conf_default: 0.22, lost_track_seconds: 2.0, enhance: false}
+analytics:
+  bin_s: 60
+  free_flow_kmh: 60
+  pcu: {car: 1.0, lcv: 1.4, bus: 3.7, truck: 3.7, motorcycle: 0.5, auto_rickshaw: 1.2, bicycle: 0.4}
+events:
+  stopped_seconds: 30

@@ -1,0 +1,12 @@
+# Already present in the shared venv (/opt/ai-projects/37-Drone-Video-Analysis/venv):
+#   ultralytics==8.4.102, torch (cu128 nightly), opencv-python 4.12, numpy, scipy,
+#   pydantic 2, pyyaml, redis 8, filterpy, boxmot 22 (optional BoT-SORT), pytest
+# Installed separately into ./.pydeps (pip install --no-deps --target .pydeps -r requirements.txt):
+supervision==0.31.7
+pyDeprecate==0.14.0
+trackers==2.7.0
+jsonargparse==4.53.0
+av==19.0.2
+psycopg==3.3.9
+psycopg-binary==3.3.9
+websockets==15.0.1

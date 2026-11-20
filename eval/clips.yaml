@@ -1,0 +1,11 @@
+# Clips for ./run.sh -m eval.run_all. Add ground truth as it becomes available:
+#   gt_counts:  CSV line_id,direction,cls,count (manual count, two people, reconciled)
+#   gt_mot:     MOTChallenge txt exported from CVAT ("MOT 1.1")
+#   gps_passes: CSV pass_ts,gps_kmh[,cls] from a GPS-logged test vehicle
+# Target set (spec 18): >= 12 clips of 3-5 min: day/night/dusk/rain CCTV, junction,
+# highway, hovering drone, moving drone.
+clips:
+  - name: drone_roundabout_night
+    config: configs/cameras/drone_roundabout_demo.yaml
+    # gt_counts: eval/gt/drone_roundabout_counts.csv
+    # gt_mot: eval/gt/drone_roundabout_mot.txt

@@ -1,0 +1,10 @@
+.pydeps/
+weights/*.pt
+weights/*.engine
+weights/*.onnx
+out/
+media/
+samples/
+__pycache__/
+.env
+*.pyc

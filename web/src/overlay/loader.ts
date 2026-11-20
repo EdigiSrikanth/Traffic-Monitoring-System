@@ -1,0 +1,164 @@
+// Overlay data written by the AI worker (services/overlay.py). The browser draws it; the
+// server only serves these files. Frame index = round(mediaTime * fps), the worker's clock.
+import { api } from "../api";
+
+export type Row = [number, number, number, number, number, number, number, number]; // tid cls x1 y1 x2 y2 kmh10 flags
+export const F_OVER = 1;
+export const F_EDGE = 2;
+
+export interface OverlayIndex {
+  version: number; camera_id: string; fps: number; width: number; height: number; chunk_frames: number;
+  base_time: string; limit_kmh: number | null; speed_note: string; speed_short?: string; speed_source?: string;
+  lines: { id: string; points: [number, number][]; in_label: string; out_label: string; forbidden: string | null }[];
+  zones: { id: string; polygon: [number, number][]; kind: string }[];
+  classes: string[]; chunks: number[]; start_s: number; processed_until_s: number; done: boolean;
+}
+
+export type Crossing = [number, string, "in" | "out", string, number, number | null]; // t line dir cls tid kmh
+export type TlEvent = [number, string, number | null, string, Record<string, any>]; // t type tid severity payload
+export type Vehicle = [number, string, number | null, number | null, number, number, string | null, string | null];
+//                     tid    cls     median_kmh     max_kmh        t0      t1      origin         dest
+
+export interface Timeline { crossings: Crossing[]; events: TlEvent[]; vehicles: Vehicle[] }
+
+const name = (k: number) => `c${String(k).padStart(5, "0")}.json.gz`;
+
+export class OverlayStore {
+  idx: OverlayIndex;
+  tl: Timeline = { crossings: [], events: [], vehicles: [] };
+  private frames = new Map<number, Row[]>();     // frame index -> rows (only loaded chunks)
+  private loaded = new Map<number, number>();    // chunk -> last use (LRU)
+  private pending = new Map<number, Promise<void>>();
+  private countCache: { k: number; v: Counts } | null = null;
+  onLoad: () => void = () => {};
+
+  constructor(private cam: string, idx: OverlayIndex) {
+    this.idx = idx;
+  }
+
+  static async open(cam: string) {
+    const idx = await api<OverlayIndex>(`/api/cameras/${cam}/overlay/index`);
+    const s = new OverlayStore(cam, idx);
+    await s.refresh(idx);
+    return s;
+  }
+
+  /** Re-read index + timeline (while a job is still running). */
+  async refresh(idx?: OverlayIndex) {
+    this.idx = idx ?? (await api<OverlayIndex>(`/api/cameras/${this.cam}/overlay/index`));
+    this.tl = await api<Timeline>(`/api/cameras/${this.cam}/overlay/timeline`);
+    this.tl.crossings.sort((a, b) => a[0] - b[0]);
+    this.tl.events.sort((a, b) => a[0] - b[0]);
+    this.countCache = null;
+  }
+
+  frameOf(t: number) {
+    return Math.round(t * this.idx.fps);
+  }
+
+  chunkOf(frame: number) {
+    return Math.floor(frame / this.idx.chunk_frames);
+  }
+
+  has(frame: number) {
+    return this.loaded.has(this.chunkOf(frame));
+  }
+
+  /** Make sure the chunks around `frame` are loaded (current, previous for traces, next). */
+  ensure(frame: number) {
+    const k = this.chunkOf(frame);
+    for (const c of [k, k - 1, k + 1]) this.load(c);
+    this.loaded.has(k) && this.loaded.set(k, performance.now());
+  }
+
+  load(k: number): Promise<void> {
+    if (k < 0 || !this.idx.chunks.includes(k)) return Promise.resolve();
+    if (this.loaded.has(k)) return Promise.resolve();
+    let p = this.pending.get(k);
+    if (!p) {
+      p = api<{ k: number; f: [number, Row[]][] }>(`/api/cameras/${this.cam}/overlay/chunk/${name(k)}`)
+        .then((c) => {
+          for (const [i, rows] of c.f) this.frames.set(i, rows);
+          this.loaded.set(k, performance.now());
+          this.evict();
+          this.onLoad();
+        })
+        .catch(() => {})
+        .finally(() => this.pending.delete(k));
+      this.pending.set(k, p);
+    }
+    return p;
+  }
+
+  private evict(max = 8) {
+    if (this.loaded.size <= max) return;
+    const old = [...this.loaded.entries()].sort((a, b) => a[1] - b[1]).slice(0, this.loaded.size - max);
+    for (const [k] of old) {
+      this.loaded.delete(k);
+      const f0 = k * this.idx.chunk_frames;
+      for (let i = f0; i < f0 + this.idx.chunk_frames; i++) this.frames.delete(i);
+    }
+  }
+
+  rows(frame: number): Row[] {
+    return this.frames.get(frame) ?? [];
+  }
+
+  /** Bottom-centre points of each track over the last `n` frames (for traces). */
+  traces(frame: number, n: number): Map<number, [number, number][]> {
+    const out = new Map<number, [number, number][]>();
+    for (const r of this.rows(frame)) out.set(r[0], []);
+    if (!out.size) return out;
+    for (let i = frame - n; i <= frame; i++) {
+      for (const r of this.frames.get(i) ?? []) {
+        const pts = out.get(r[0]);
+        if (pts) pts.push([(r[2] + r[4]) / 2, r[5]]);
+      }
+    }
+    return out;
+  }
+
+  /** Speed samples of one track from the loaded chunks: [t, km/h]. */
+  speedSeries(tid: number): [number, number][] {
+    const out: [number, number][] = [];
+    const keys = [...this.frames.keys()].sort((a, b) => a - b);
+    for (const i of keys) {
+      const r = this.frames.get(i)!.find((x) => x[0] === tid);
+      if (r && r[6] >= 0) out.push([i / this.idx.fps, r[6] / 10]);
+    }
+    return out;
+  }
+
+  /** Line totals from all crossings up to video time t. */
+  countsAt(t: number): Counts {
+    const cr = this.tl.crossings;
+    let lo = 0, hi = cr.length;                    // first crossing with time > t
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (cr[m][0] <= t) lo = m + 1;
+      else hi = m;
+    }
+    if (this.countCache?.k === lo) return this.countCache.v;
+    const v: Counts = {};
+    for (let i = 0; i < lo; i++) {
+      const [, line, dir, cls] = cr[i];
+      const l = (v[line] ??= { in: {}, out: {} });
+      l[dir][cls] = (l[dir][cls] ?? 0) + 1;
+    }
+    this.countCache = { k: lo, v };
+    return v;
+  }
+
+  /** Day or night at time t (from the day/night events). */
+  stateAt(t: number): string {
+    let s: string | null = null;
+    for (const e of this.tl.events) {
+      if (e[1] !== "daynight") continue;
+      if (e[0] <= t + 1e-6 || s === null) s = e[4].state;
+      if (e[0] > t) break;
+    }
+    return s ?? "day";
+  }
+}
+
+export type Counts = Record<string, { in: Record<string, number>; out: Record<string, number> }>;

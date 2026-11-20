@@ -1,0 +1,19 @@
+{
+  "meta": {
+    "when": "20261117_172228",
+    "commit": "n/a"
+  },
+  "results": [
+    {
+      "clip": "drone_roundabout_night",
+      "model": "weights/yolo26x_traffic.pt",
+      "imgsz": 960,
+      "tracker": "bytetrack",
+      "frames": 479,
+      "processing_fps": 51.55,
+      "source_fps": 29.97,
+      "realtime": true,
+      "accept": true
+    }
+  ]
+}

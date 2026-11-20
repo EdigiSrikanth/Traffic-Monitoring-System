@@ -1,0 +1,46 @@
+# Demo on a DJI night clip: the hover over the divided road + roundabout (66-82 s).
+# The drone drifts slightly, so pixel lines are approximate; speed uses a rough
+# nadir GSD (0.05 m/px estimated from car length) and is NOT a validated calibration.
+id: drone_roundabout_demo
+name: "DJI 2026-07-14 20:10 roundabout (demo)"
+start_time: 2026-07-14T20:10:06+05:30   # from the file name; the MP4 creation_time is ~30 min off
+source:
+  type: file
+  uri: samples/drone_videos/14-07-26/DJI_20260714201006_0001_S.MP4
+  start_s: 66
+  end_s: 82
+model:
+  weights: weights/yolo26x_traffic.pt
+  imgsz: 960
+  conf_default: 0.30
+  conf_per_class: {motorcycle: 0.25, auto_rickshaw: 0.25, bicycle: 0.25}
+tracker:
+  type: bytetrack
+  lost_track_seconds: 1.5
+lines:
+  - id: north_left
+    points: [[760, 470], [1000, 470]]
+    in_direction_label: "northbound"
+    out_direction_label: "southbound"
+  - id: north_right
+    points: [[1170, 480], [1460, 480]]
+    in_direction_label: "northbound"
+    out_direction_label: "southbound"
+  - id: west_arm
+    points: [[240, 860], [240, 600]]
+    in_direction_label: "westbound"
+    out_direction_label: "eastbound"
+zones:
+  - {id: arm_n_left,  kind: arm, polygon: [[760, 200], [1000, 200], [1010, 560], [700, 560]], length_m: 18}
+  - {id: arm_n_right, kind: arm, polygon: [[1130, 200], [1350, 200], [1520, 560], [1200, 560]], length_m: 18}
+  - {id: arm_w,       kind: arm, polygon: [[0, 620], [420, 620], [420, 860], [0, 860]], length_m: 21}
+  - {id: arm_se,      kind: arm, polygon: [[1300, 850], [1650, 850], [1750, 1080], [1300, 1080]]}
+calibration:
+  gsd_m_per_px: 0.05
+speed:
+  limit_kmh: 40
+daynight:
+  night_below: 60
+  day_above: 80
+analytics:
+  free_flow_kmh: 40
