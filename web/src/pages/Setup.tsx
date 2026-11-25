@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { Arrow, Circle, Group, Image as KImage, Layer, Line, Stage, Text } from "react-konva";
 import type Konva from "konva";
 import {
-  CameraCfg, CameraRow, LineCfg, Meta, Pt, VideoMeta, ZoneCfg, api, errorText, fmtDur, withKey,
+  CameraCfg, CameraRow, LineCfg, Meta, Pt, VideoMeta, ZoneCfg, ZoneKind, api, errorText, fmtDur, isLive, withKey, zoneKinds,
 } from "../api";
 import { ZONE_COLORS } from "../colors";
 import { ErrorBox, Modal, StatusBadge } from "../components/ui";
@@ -14,6 +14,15 @@ type Sel = { kind: "line" | "zone" | "calib"; i: number } | null;
 const CAL_LABELS = ["TL", "TR", "BR", "BL"];
 const LINE_COLOR = "#f0efec";
 const CAL_COLOR = "#fab219";
+const ZONE_KIND_OPTS: [ZoneKind, string][] = [
+  ["generic", "generic (occupancy)"],
+  ["arm", "arm (turning movements)"],
+  ["carriageway", "carriageway (pedestrian alerts)"],
+  ["crossing", "pedestrian crossing"],
+  ["stop_allowed", "stop allowed (signal/parking)"],
+];
+// pedestrian alert = "in a carriageway and NOT in a crossing": both on one zone never alerts
+const KIND_CLASH: Partial<Record<ZoneKind, ZoneKind>> = { carriageway: "crossing", crossing: "carriageway" };
 
 function inNormal(p1: Pt, p2: Pt): Pt {
   // sv.LineZone(start=p1, end=p2): moving along (dy, -dx) counts as "in" (verified in tests)
@@ -110,7 +119,7 @@ export default function Setup() {
     if (draft.length < 3) return;
     update((c) => {
       const zid = nextId("zone", c.zones.map((z) => z.id));
-      c.zones.push({ id: zid, polygon: draft, kind: "generic", length_m: null, stop_line: null });
+      c.zones.push({ id: zid, polygon: draft, kind: "generic", kinds: ["generic"], length_m: null, stop_line: null });
       setSel({ kind: "zone", i: c.zones.length - 1 });
     });
     setDraft([]);
@@ -241,7 +250,7 @@ export default function Setup() {
         {saved && !dirty && <span className="sub">{saved}</span>}
         {dirty && <span className="sub">Unsaved changes</span>}
         <button onClick={save} disabled={!dirty || busy}>Save</button>
-        <button className="primary" onClick={saveAndRun} disabled={busy || row.status === "preparing"}>Save &amp; process</button>
+        <button className="primary" onClick={saveAndRun} disabled={busy || row.status === "preparing"}>{isLive(cfg) ? "Save & go live" : <>Save &amp; process</>}</button>
         <Link className="btn" to={`/cameras/${id}/run`}>Run view</Link>
         <Link className="btn" to={`/cameras/${id}/analytics`}>Analytics</Link>
       </div>
@@ -281,19 +290,31 @@ export default function Setup() {
               else if (c.calibration?.image_points) c.calibration.image_points[j] = p;
             })}
           />
-          <div className="row mt">
-            <span className="sub" style={{ width: 90 }}>Frame at {t.toFixed(1)} s</span>
-            <input type="range" min={0} max={Math.max(0, (vm.duration_s || 1) - 0.5)} step={0.5} value={t}
-              onChange={(e) => setT(+e.target.value)} style={{ flex: 1 }} />
-            <button className="small" onClick={() => update((c) => { c.source.start_s = t; })}>Set as start</button>
-            <button className="small" onClick={() => update((c) => { c.source.end_s = t; })}>Set as end</button>
-          </div>
-          <div className="sub" style={{ marginTop: 6 }}>
-            Processing segment: {cfg.source.start_s.toFixed(1)} s → {cfg.source.end_s != null ? `${cfg.source.end_s.toFixed(1)} s` : "end of video"}
-            {(cfg.source.start_s > 0 || cfg.source.end_s != null) && (
-              <button className="small" style={{ marginLeft: 8 }} onClick={() => update((c) => { c.source.start_s = 0; c.source.end_s = null; })}>Whole video</button>
-            )}
-          </div>
+          {isLive(cfg) ? (
+            <div className="row mt">
+              <span className="sub" style={{ flex: 1 }}>
+                Live frame: the newest recorded frame, or one taken from the camera.
+                {cfg.source.stream?.mode === "push" && " Push cameras show a frame once something is publishing."}
+              </span>
+              <button className="small" onClick={() => setT((x) => x + 1)}>Refresh frame</button>
+            </div>
+          ) : (
+            <>
+              <div className="row mt">
+                <span className="sub" style={{ width: 90 }}>Frame at {t.toFixed(1)} s</span>
+                <input type="range" min={0} max={Math.max(0, (vm.duration_s || 1) - 0.5)} step={0.5} value={t}
+                  onChange={(e) => setT(+e.target.value)} style={{ flex: 1 }} />
+                <button className="small" onClick={() => update((c) => { c.source.start_s = t; })}>Set as start</button>
+                <button className="small" onClick={() => update((c) => { c.source.end_s = t; })}>Set as end</button>
+              </div>
+              <div className="sub" style={{ marginTop: 6 }}>
+                Processing segment: {cfg.source.start_s.toFixed(1)} s → {cfg.source.end_s != null ? `${cfg.source.end_s.toFixed(1)} s` : "end of video"}
+                {(cfg.source.start_s > 0 || cfg.source.end_s != null) && (
+                  <button className="small" style={{ marginLeft: 8 }} onClick={() => update((c) => { c.source.start_s = 0; c.source.end_s = null; })}>Whole video</button>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         <div className="side">
@@ -395,7 +416,12 @@ function Canvas(props: {
               <Group key={`z${i}`}>
                 <Line points={flat(z.polygon)} closed stroke={c} strokeWidth={isSel ? 3 : 2} fill={c + "26"}
                   onClick={() => !drawing && props.onSelect({ kind: "zone", i })} />
-                <Text x={z.polygon[0][0] * s + 4} y={z.polygon[0][1] * s + 4} text={`${z.id} (${z.kind})`} fill={c} fontSize={12} />
+                {zoneKinds(z).length > 1 && (   /* several jobs: dashed outline in the 2nd kind's colour */
+                  <Line points={flat(z.polygon)} closed stroke={ZONE_COLORS[zoneKinds(z)[1]] ?? c} strokeWidth={2}
+                    dash={[8, 8]} listening={false} />
+                )}
+                <Text x={z.polygon[0][0] * s + 4} y={z.polygon[0][1] * s + 4}
+                  text={`${z.id} (${zoneKinds(z).join(" + ")})`} fill={c} fontSize={12} />
                 {isSel && z.polygon.map((p, j) => handle("zone", i, j, p, c))}
               </Group>
             );
@@ -525,15 +551,31 @@ function Geometry({ cfg, sel, setSel, update, onPreview, video, geom, startRef }
               })} />
             </div>
             <div className="fields">
-              <label className="field">Kind
-                <select value={z.kind} onChange={(e) => update((c) => { c.zones[i].kind = e.target.value as any; })}>
-                  <option value="generic">generic (occupancy)</option>
-                  <option value="arm">arm (turning movements)</option>
-                  <option value="carriageway">carriageway (pedestrian alerts)</option>
-                  <option value="crossing">pedestrian crossing</option>
-                  <option value="stop_allowed">stop allowed (signal/parking)</option>
-                </select>
-              </label>
+              <div className="field" style={{ gridColumn: "1 / -1" }}>Used for (tick one or more; every zone also measures occupancy)
+                <div className="row" style={{ flexWrap: "wrap", gap: "4px 14px" }}>
+                  {ZONE_KIND_OPTS.map(([k, label]) => {
+                    const ks = zoneKinds(z);
+                    const clash = KIND_CLASH[k];
+                    const blocked = !!clash && ks.includes(clash);
+                    return (
+                      <label key={k} className="row sub" title={blocked ? "A zone can't be both carriageway and pedestrian crossing: pedestrians in it would never raise an alert. Draw the crossing as its own zone." : undefined}
+                        style={blocked ? { opacity: 0.45 } : undefined}>
+                        <input type="checkbox" checked={ks.includes(k)} disabled={blocked}
+                          onChange={(e) => update((c) => {
+                            // generic = occupancy only: ticking it clears the others, ticking another clears it
+                            let next = k === "generic" ? [] as ZoneKind[]
+                              : zoneKinds(c.zones[i]).filter((x) => x !== "generic" && x !== k) as ZoneKind[];
+                            if (e.target.checked && k !== "generic") next.push(k);
+                            if (!next.length) next = ["generic"];
+                            c.zones[i].kinds = next;
+                            c.zones[i].kind = next[0];
+                          })} />
+                        <span className="swatch" style={{ background: ZONE_COLORS[k] }} /> {label}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
               <label className="field">Length (m)<input type="number" value={z.length_m ?? ""} placeholder="for density"
                 onChange={(e) => update((c) => { c.zones[i].length_m = num(e.target.value); })} /></label>
               <label className="field">Queue from line
@@ -644,15 +686,34 @@ function Settings({ cfg, update, meta }: { cfg: CameraCfg; update: Upd; meta: Me
       <div className="card stack">
         <h3>General</h3>
         <label className="field">Name<input value={cfg.name} onChange={(e) => update((c) => { c.name = e.target.value; })} /></label>
-        <label className="field">Video start time (wall clock, for time-of-day charts)
-          <input type="datetime-local" step={1} value={cfg.start_time ? toLocalInput(cfg.start_time) : ""}
-            onChange={(e) => update((c) => { c.start_time = e.target.value ? new Date(e.target.value).toISOString() : null; })} />
-          <span className="sub">Empty = taken from the file’s metadata, else the processing time.</span>
-        </label>
-        <div className="fields">
-          <Field label="Segment start (s)" value={cfg.source.start_s} step={0.5} onChange={(v) => update((c) => { c.source.start_s = v ?? 0; })} />
-          <Field label="Segment end (s)" value={cfg.source.end_s} step={0.5} onChange={(v) => update((c) => { c.source.end_s = v; })} />
-        </div>
+        {isLive(cfg) ? (
+          <>
+            <label className="row"><input type="checkbox" checked={!!cfg.source.autostart}
+              onChange={(e) => update((c) => { c.source.autostart = e.target.checked; })} /> Start again automatically after a server restart</label>
+            {cfg.source.stream && (
+              <label className="field">Recording
+                <select value={cfg.source.stream.transcode} onChange={(e) => update((c) => { c.source.stream!.transcode = e.target.value as any; })}>
+                  <option value="auto">Normalise (recommended; fixes DJI timestamps and frame rate)</option>
+                  <option value="copy">Copy as is (clean H.264 sources only)</option>
+                  <option value="nvenc">Normalise on the GPU encoder (NVENC)</option>
+                  <option value="x264">Normalise on the CPU (x264)</option>
+                </select>
+              </label>
+            )}
+          </>
+        ) : (
+          <>
+            <label className="field">Video start time (wall clock, for time-of-day charts)
+              <input type="datetime-local" step={1} value={cfg.start_time ? toLocalInput(cfg.start_time) : ""}
+                onChange={(e) => update((c) => { c.start_time = e.target.value ? new Date(e.target.value).toISOString() : null; })} />
+              <span className="sub">Empty = taken from the file’s metadata, else the processing time.</span>
+            </label>
+            <div className="fields">
+              <Field label="Segment start (s)" value={cfg.source.start_s} step={0.5} onChange={(v) => update((c) => { c.source.start_s = v ?? 0; })} />
+              <Field label="Segment end (s)" value={cfg.source.end_s} step={0.5} onChange={(v) => update((c) => { c.source.end_s = v; })} />
+            </div>
+          </>
+        )}
       </div>
 
       <div className="card stack">

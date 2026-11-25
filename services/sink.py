@@ -2,7 +2,9 @@
 
 CsvSink     Phase-1 files in out/<camera>/
 DbSink      TimescaleDB batches + Redis live state (numbers only, never pixels), on a background thread with a
-            bounded queue; on DB failure rows go to a fallback JSONL file.
+            bounded queue; on DB failure rows go to a size-capped, rotated fallback JSONL file, which is
+            replayed into the DB when it is reachable again (at start and every `replay_s`). Every loss
+            (queue full, fallback full) is counted in `stats()`, never only logged.
 MultiSink   fan-out.
 """
 from __future__ import annotations
@@ -40,7 +42,11 @@ def _jsonable(v):
     return v
 
 
+TIME_COLS = ("ts", "end_ts", "bucket")
+
+
 class Sink:
+    def stats(self) -> dict: return {}
     def camera(self, cfg): ...
     def crossing(self, row: dict): ...
     def vehicle(self, row: dict): ...
@@ -99,13 +105,21 @@ class DbSink(Sink):
 
     def __init__(self, camera_id: str, database_url: str | None, redis_url: str | None,
                  fallback_path: str | Path, flush_s: float = 2.0, batch: int = 500,
-                 maxsize: int = 20000):
+                 maxsize: int = 20000, fallback_max_mb: float = 512.0, rotate_mb: float = 64.0,
+                 replay_s: float = 300.0):
         self.cam = camera_id
         self.db_url, self.redis_url = database_url, redis_url
         self.fallback = Path(fallback_path)
         self.flush_s, self.batch = flush_s, batch
+        self.fallback_max = fallback_max_mb * 2**20
+        self.rotate = rotate_mb * 2**20
+        self.replay_s = replay_s
         self.q: queue.Queue = queue.Queue(maxsize=maxsize)
-        self.dropped = 0
+        self.dropped = 0                 # queue full (DB too slow)
+        self.fallback_rows = 0           # rows written to the fallback file
+        self.fallback_dropped = 0        # fallback full: rows lost
+        self.replayed_rows = 0
+        self.db_ok = True
         self.redis = None
         if redis_url:
             import redis
@@ -152,11 +166,17 @@ class DbSink(Sink):
             self._conn = psycopg.connect(self.db_url, autocommit=False, connect_timeout=5)
         return self._conn
 
-    def _write(self, pending: dict[str, list[dict]]):
+    def stats(self) -> dict:
+        return {"db_ok": self.db_ok, "db_queue_dropped": self.dropped,
+                "fallback_rows": self.fallback_rows, "fallback_dropped": self.fallback_dropped,
+                "replayed_rows": self.replayed_rows}
+
+    def _insert(self, pending: dict[str, list[dict]]):
+        """One transaction; raises on failure."""
+        conn = self._connect()
+        if conn is None:
+            raise RuntimeError("no DATABASE_URL")
         try:
-            conn = self._connect()
-            if conn is None:
-                raise RuntimeError("no DATABASE_URL")
             with conn.cursor() as cur:
                 for row in pending.pop("cameras", []):
                     cur.execute(
@@ -176,25 +196,97 @@ class DbSink(Sink):
                         sql += f" ON CONFLICT {self.UPSERT[table]} DO UPDATE SET {upd}"
                     cur.executemany(sql, [{c: r.get(c) for c in cols} for r in rows])
             conn.commit()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            raise
+
+    def _write(self, pending: dict[str, list[dict]]):
+        try:
+            self._insert(pending)
+            self.db_ok = True
         except Exception as exc:
-            log.error("DB write failed (%s); %d rows -> %s", exc,
-                      sum(len(v) for v in pending.values()), self.fallback)
-            if self._conn is not None:
+            self.db_ok = False
+            n = sum(len(v) for v in pending.values())
+            log.error("DB write failed (%s); %d rows -> %s", exc, n, self.fallback)
+            self._to_fallback(pending, n)
+
+    # -- fallback file: capped and rotated, then replayed --
+    def _fallback_files(self) -> list[Path]:
+        d = self.fallback.parent
+        return sorted(d.glob(self.fallback.stem + "*.jsonl")) if d.exists() else []
+
+    def _to_fallback(self, pending: dict[str, list[dict]], n: int):
+        used = sum(p.stat().st_size for p in self._fallback_files())
+        if used >= self.fallback_max:
+            self.fallback_dropped += n
+            log.error("DB fallback is full (%.0f MB): %d rows LOST", used / 2**20, n)
+            return
+        self.fallback.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.fallback, "a") as f:
+            for table, rows in pending.items():
+                for r in rows:
+                    f.write(json.dumps({"table": table, **r}, default=str) + "\n")
+        self.fallback_rows += n
+        if self.fallback.stat().st_size >= self.rotate:
+            self._rotate()
+
+    def _rotate(self) -> Path | None:
+        if not self.fallback.exists():
+            return None
+        dst = self.fallback.with_name(f"{self.fallback.stem}.{time.time_ns()}.jsonl")
+        os.replace(self.fallback, dst)
+        return dst
+
+    def replay(self) -> int:
+        """Write the fallback rows into the DB (oldest file first). A file is deleted only
+        after its rows are committed; on failure it stays for the next attempt."""
+        if not self.db_url:
+            return 0
+        self._rotate()                               # never replay a file still being appended to
+        done = 0
+        for path in [p for p in self._fallback_files() if p != self.fallback]:
+            pending: dict[str, list[dict]] = {}
+            for line in path.read_text().splitlines():
                 try:
-                    self._conn.close()
-                except Exception:
-                    pass
-                self._conn = None
-            self.fallback.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.fallback, "a") as f:
-                for table, rows in pending.items():
-                    for r in rows:
-                        f.write(json.dumps({"table": table, **r}, default=str) + "\n")
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                table = r.pop("table", None)
+                if table not in self.TABLES and table != "cameras":
+                    continue
+                for c in TIME_COLS:
+                    if isinstance(r.get(c), str):
+                        r[c] = datetime.fromisoformat(r[c])
+                pending.setdefault(table, []).append(r)
+            n = sum(len(v) for v in pending.values())
+            try:
+                self._insert(dict(sorted(pending.items(), key=lambda kv: kv[0] != "cameras")))
+            except Exception as exc:
+                log.warning("fallback replay of %s failed (%s); will retry", path.name, exc)
+                break
+            path.unlink()
+            done += n
+        if done:
+            self.replayed_rows += done
+            log.info("replayed %d fallback rows into the DB", done)
+        return done
 
     def _run(self):
         pending: dict[str, list[dict]] = {}
         n, last = 0, time.monotonic()
+        next_replay = time.monotonic()               # first attempt right away
         while True:
+            if time.monotonic() >= next_replay:
+                next_replay = time.monotonic() + self.replay_s
+                if self._fallback_files():
+                    try:
+                        self.replay()
+                    except Exception as exc:
+                        log.warning("fallback replay error: %s", exc)
             try:
                 table, row = self.q.get(timeout=0.2)
                 pending.setdefault(table, []).append(row)
@@ -214,8 +306,9 @@ class DbSink(Sink):
     def close(self):
         self._stop.set()
         self._t.join(timeout=30)
-        if self.dropped:
-            log.warning("DbSink dropped %d rows (queue full)", self.dropped)
+        if self.dropped or self.fallback_dropped:
+            log.warning("DbSink lost %d rows (queue full) and %d rows (fallback full)",
+                        self.dropped, self.fallback_dropped)
 
 
 class MultiSink(Sink):
@@ -223,6 +316,9 @@ class MultiSink(Sink):
         self.sinks = [s for s in sinks if s is not None]
 
     def __getattribute__(self, name):
+        if name == "stats":
+            sinks = object.__getattribute__(self, "sinks")
+            return lambda: {k: v for s in sinks for k, v in s.stats().items()}
         if name in ("camera", "crossing", "vehicle", "bins", "event", "live", "close"):
             sinks = object.__getattribute__(self, "sinks")
             return lambda *a, **k: [getattr(s, name)(*a, **k) for s in sinks]

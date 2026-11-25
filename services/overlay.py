@@ -7,7 +7,14 @@ plays the ORIGINAL video and paints boxes, labels, traces, lines and the info ca
 out/<camera>/overlay/
     index.json          fps, size, classes, lines, zones, chunk list, processed_until_s, done
     c00012.json.gz      frames of one 10 s chunk: {"k": 12, "f": [[idx, [[tid, cls, x1, y1, x2, y2, kmh10, flags], ...]], ...]}
-    timeline.json       crossings, events (incl. day/night), finished vehicles; all with video time t (s)
+    timeline.jsonl      append-only while running: one line per chunk flush with only the NEW
+                        crossings, events and vehicles ({"c": [...], "e": [...], "v": [...]})
+    timeline.json       the merged timeline, written once when the run ends; all with video time t (s)
+
+The timeline used to be kept whole in memory and rewritten on every chunk flush: memory
+and write cost grew with the run length (quadratic I/O over a 24/7 stream). Now the
+writer holds only what is not yet flushed; `read_timeline` merges for the API, whose
+response is unchanged ({"crossings", "events", "vehicles"}).
 
 Box values are integer pixels; kmh10 = speed x 10 (or -1 if unknown).
 flags: 1 = over the speed limit, 2 = box cut by the frame edge (speed not measured).
@@ -44,13 +51,23 @@ class OverlayWriter(Sink):
     """Also a Sink: crossings, events and finished vehicles become the timeline."""
 
     def __init__(self, out_dir: Path, cfg, fps: float, width: int, height: int,
-                 base_time: datetime, limit_kmh: float | None, speed_note: str):
+                 base_time: datetime, limit_kmh: float | None, speed_note: str,
+                 chunk_s: float = CHUNK_S, resume: bool = False, session: str | None = None):
+        """`chunk_s`: 10 s for files; live sessions use 2 s (overlay latency). `resume`: keep
+        the chunks and timeline already written (a restarted worker continuing a live
+        session) instead of replacing the previous overlay."""
         self.dir = Path(out_dir) / "overlay"
         self.dir.mkdir(parents=True, exist_ok=True)
-        for p in self.dir.glob("*"):              # a new run replaces the previous overlay
-            p.unlink()
+        prev = None
+        if resume and (self.dir / "index.json").exists():
+            prev = json.loads((self.dir / "index.json").read_text())
+            chunk_s = prev["chunk_frames"] / fps
+            (self.dir / "timeline.json").unlink(missing_ok=True)   # re-merged at the end
+        else:
+            for p in self.dir.glob("*"):          # a new run replaces the previous overlay
+                p.unlink()
         self.fps, self.w, self.h, self.base = fps, width, height, base_time
-        self.chunk_frames = max(1, int(round(fps * CHUNK_S)))
+        self.chunk_frames = max(1, int(round(fps * chunk_s)))
         self.limit = limit_kmh
         self.classes: list[str] = []
         self._cls_idx: dict[str, int] = {}
@@ -69,9 +86,18 @@ class OverlayWriter(Sink):
             "lines": [{"id": l.id, "points": [list(map(float, p)) for p in l.points],
                        "in_label": l.in_direction_label, "out_label": l.out_direction_label,
                        "forbidden": l.forbidden_direction} for l in cfg.lines],
-            "zones": [{"id": z.id, "polygon": [list(map(float, p)) for p in z.polygon], "kind": z.kind}
+            "zones": [{"id": z.id, "polygon": [list(map(float, p)) for p in z.polygon], "kind": z.kind,
+                       "kinds": list(z.kinds)}
                       for z in cfg.zones],
         }
+        if session is not None:
+            self.meta.update(live=True, session=session)
+        if prev:                                  # continue where the last whole chunk ended
+            self.classes = list(prev.get("classes") or [])
+            self._cls_idx = {c: i for i, c in enumerate(self.classes)}
+            self.chunks = list(prev.get("chunks") or [])
+            self.first_idx = int(round(prev.get("start_s", 0) * fps))
+            self.last_idx = int(round(prev.get("processed_until_s", 0) * fps)) - 1
 
     # ---- time helpers
     def _t(self, ts: datetime) -> float:
@@ -128,9 +154,23 @@ class OverlayWriter(Sink):
             "processed_until_s": round(until / self.fps, 3),
             "done": done,
         }
+        self._append_timeline()
         _atomic_write(self.dir / "index.json", json.dumps(idx, separators=(",", ":")).encode())
-        tl = {"crossings": self.crossings, "events": self.events, "vehicles": self.vehicles}
-        _atomic_write(self.dir / "timeline.json", json.dumps(tl, separators=(",", ":"), default=str).encode())
+        if done:                       # one merged file for finished runs (and older readers)
+            tl = read_timeline(self.dir) or {"crossings": [], "events": [], "vehicles": []}
+            _atomic_write(self.dir / "timeline.json",
+                          json.dumps(tl, separators=(",", ":"), default=str).encode())
+
+    def _append_timeline(self):
+        """Append what is new since the last flush, then forget it (bounded memory)."""
+        if not (self.crossings or self.events or self.vehicles):
+            return
+        line = json.dumps({"c": self.crossings, "e": self.events, "v": self.vehicles},
+                          separators=(",", ":"), default=str)
+        with open(self.dir / "timeline.jsonl", "a") as f:
+            f.write(line + "\n")
+            f.flush()
+        self.crossings, self.events, self.vehicles = [], [], []
 
     # ---- Sink interface (timeline)
     def crossing(self, row: dict):
@@ -154,6 +194,28 @@ class OverlayWriter(Sink):
             self._flush_chunk()
         self.cur_k = None
         self._write_index(done=True)
+
+
+def read_timeline(overlay_dir: Path) -> dict | None:
+    """The whole timeline of a run: the merged file once the run is finished, else the
+    append-only lines merged (a line being written right now is skipped, not an error)."""
+    d = Path(overlay_dir)
+    jl, full = d / "timeline.jsonl", d / "timeline.json"
+    if full.exists() and (not jl.exists() or full.stat().st_mtime >= jl.stat().st_mtime):
+        return json.loads(full.read_bytes())
+    if not jl.exists():
+        return None
+    tl = {"crossings": [], "events": [], "vehicles": []}
+    with open(jl) as f:
+        for line in f:
+            try:
+                part = json.loads(line)
+            except ValueError:
+                continue                     # partially written last line
+            tl["crossings"] += part.get("c", [])
+            tl["events"] += part.get("e", [])
+            tl["vehicles"] += part.get("v", [])
+    return tl
 
 
 def read_chunk(path: Path) -> dict:

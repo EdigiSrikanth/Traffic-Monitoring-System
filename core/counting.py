@@ -62,17 +62,28 @@ class LineCounter:
     def forget(self, tid: int):
         self.seen.discard((tid, "in"))
         self.seen.discard((tid, "out"))
+        # sv.LineZone keeps a per-ID side history for ever: drop it (memory, and a reused
+        # ID must never inherit another vehicle's side of the line)
+        getattr(self.zone, "crossing_state_history", {}).pop(tid, None)
+
+    def reset_tracks(self):
+        """Stream discontinuity: forget every track's crossing state, keep the totals."""
+        self.seen.clear()
+        hist = getattr(self.zone, "crossing_state_history", None)
+        if hist is not None:
+            hist.clear()
 
 
 class ZoneMonitor:
-    def __init__(self, zone_id: str, polygon, kind: str = "generic"):
-        self.id, self.kind = zone_id, kind
+    def __init__(self, zone_id: str, polygon, kind: str = "generic", kinds=None):
+        self.id, self.kind = zone_id, kind            # kind: the main one (colour)
+        self.kinds = list(kinds) if kinds else [kind]
         self.polygon = np.asarray(polygon, dtype=np.int64)
         self.zone = sv.PolygonZone(polygon=self.polygon, triggering_anchors=[ANCHOR])
 
     @classmethod
     def from_cfg(cls, z) -> "ZoneMonitor":
-        return cls(z.id, z.polygon, z.kind)
+        return cls(z.id, z.polygon, z.kind, z.kinds)
 
     def update(self, det: sv.Detections) -> np.ndarray:
         """Boolean mask: which detections have their anchor inside the zone."""
@@ -99,6 +110,10 @@ class ODTracker:
                 t = int(tid)
                 self.first.setdefault(t, zid)
                 self.last[t] = zid
+
+    def reset_tracks(self):
+        self.first.clear()
+        self.last.clear()
 
     def finalize(self, tid: int, cls: str | None) -> tuple[str | None, str | None]:
         """cls=None records nothing (e.g. a track that ended up voted 'person')."""

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CameraRow, Progress, api, errorText, fmtDur, fmtNum, wsUrl } from "../api";
+import { CameraRow, Progress, PushUrls, Session, StreamStatus, api, errorText, fmtDur, fmtNum, isLive, wsUrl } from "../api";
 import { sortClasses } from "../colors";
+import { PushPanel, StreamHealth } from "../components/Live";
 import OverlayPlayer from "../components/OverlayPlayer";
 import { ClassLabel, ErrorBox, EVENT_LABEL, ProgressBar, StatusBadge, Tile } from "../components/ui";
 
@@ -12,7 +13,7 @@ interface LiveMsg {
   events: { type: string; track_id: number | null; [k: string]: any }[];
 }
 
-const ACTIVE = ["running", "queued", "preparing"];
+const ACTIVE = ["running", "queued", "preparing", "restarting"];
 
 export default function Run() {
   const { id = "" } = useParams();
@@ -22,6 +23,10 @@ export default function Run() {
   const [feed, setFeed] = useState<{ t: string; e: any }[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [log, setLog] = useState<string | null>(null);
+  const [stream, setStream] = useState<StreamStatus | null>(null);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sid, setSid] = useState<string | null>(null);        // null = newest session
+  const [push, setPush] = useState<PushUrls | null>(null);
   const prevStatus = useRef<string | null>(null);
 
   const load = useCallback(() => api<CameraRow>(`/api/cameras/${id}`).then((r) => {
@@ -31,6 +36,24 @@ export default function Run() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // live cameras: stream health + recorded sessions, refreshed while it runs
+  const live_ = isLive(row?.config);
+  useEffect(() => {
+    if (!live_) return;
+    let dead = false;
+    const get = () => {
+      api<StreamStatus>(`/api/cameras/${id}/stream`).then((x) => {
+        if (dead) return;
+        setStream(x);
+        if (x.push) setPush(x.push);
+      }).catch(() => {});
+      api<Session[]>(`/api/cameras/${id}/sessions`).then((x) => { if (!dead) setSessions(x); }).catch(() => {});
+    };
+    get();
+    const iv = window.setInterval(get, 2000);
+    return () => { dead = true; clearInterval(iv); };
+  }, [id, live_]);
 
   // live socket: counts, active tracks, events, progress
   useEffect(() => {
@@ -87,6 +110,9 @@ export default function Run() {
   if (!row) return error ? <ErrorBox error={error} /> : <div className="empty">Loading…</div>;
   const cfg = row.config!;
   const running = ACTIVE.includes(row.status);
+  const liveCam = isLive(cfg);
+  const session = liveCam ? (sid ?? sessions[0]?.session ?? null) : null;
+  const lag = (prog as any)?.stream?.lag_s as number | undefined;
   const lr = row.last_run;
   const frac = prog?.total ? prog.frames / prog.total : 0;
 
@@ -96,7 +122,7 @@ export default function Run() {
         <div>
           <h1>{row.name}</h1>
           <div className="sub">
-            Processing · {cfg.lines.length} lines · {cfg.zones.length} zones · speed{" "}
+            {liveCam ? `Live ${cfg.source.stream?.protocol ?? ""}` : "Processing"} · {cfg.lines.length} lines · {cfg.zones.length} zones · speed{" "}
             {cfg.calibration ? "calibrated" : !cfg.speed.auto ? "off" : (row.meta as any)?.dji_telemetry ? "from DJI telemetry" : "approximate (car size)"}
           </div>
         </div>
@@ -104,6 +130,8 @@ export default function Run() {
         <div className="grow" />
         {running ? (
           <button className="danger" onClick={stop}>Stop</button>
+        ) : liveCam ? (
+          <button className="primary" onClick={start}>Go live</button>
         ) : (
           <button className="primary" onClick={start}>{lr ? "Process again" : "Start processing"}</button>
         )}
@@ -115,7 +143,32 @@ export default function Run() {
         <div className="info">No count lines yet. Draw them in Setup to get counts, flow and speeds per line.</div>
       )}
 
-      {(running || (prog && prog.state !== "done")) && prog && (
+      {liveCam && cfg.source.stream?.mode === "push" && push && !running && (
+        <div className="card mt">
+          <h2>Publish to this camera</h2>
+          <PushPanel cam={id} push={push} onRotated={setPush} />
+        </div>
+      )}
+      {liveCam && !cfg.calibration && cfg.speed.auto && (
+        <div className="info mt">
+          Live streams carry no DJI flight telemetry, so speeds use the car-size scale (about ±25 %).
+          For accurate speeds, calibrate in Setup (road rectangle or metres per pixel).
+        </div>
+      )}
+
+      {liveCam && running && prog && (
+        <div className="card mt">
+          <div className="row">
+            <b>{prog.state === "finalizing" ? "Finishing up…" : "Analysing live"}</b>
+            <span className="sub">
+              {prog.frames} frames · stream time {fmtNum(prog.video_ts)} s · {prog.fps} FPS
+              {lag != null ? ` · ${fmtNum(lag, 1)} s behind the recording` : ""}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {!liveCam && (running || (prog && prog.state !== "done")) && prog && (
         <div className="card mt">
           <div className="row" style={{ marginBottom: 8 }}>
             <b>{prog.state === "finalizing" ? "Finishing up…" : `${Math.round(frac * 100)}%`}</b>
@@ -129,9 +182,27 @@ export default function Run() {
 
       <div className="grid g2 mt" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
         <div className="card">
-          <OverlayPlayer cam={id} name={row.name} running={running} version={lr?.finished_at ?? ""} />
+          {liveCam && sessions.length > 1 && (
+            <div className="row" style={{ marginBottom: 8 }}>
+              <span className="sub">Recording</span>
+              <select value={session ?? ""} onChange={(e) => setSid(e.target.value || null)}>
+                {sessions.map((x, i) => (
+                  <option key={x.session} value={i === 0 ? "" : x.session}>
+                    {new Date(x.created * 1000).toLocaleString()} · {fmtDur(x.duration_s)}{x.ended ? "" : " · live"}
+                    {x.runs > 1 ? ` · ${x.runs - 1} reconnects` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {liveCam && !session ? (
+            <div className="empty">{running ? "Connecting to the stream…" : "Press Go live to start recording and analysing this stream."}</div>
+          ) : (
+            <OverlayPlayer cam={id} name={row.name} running={running} version={lr?.finished_at ?? ""} session={session} />
+          )}
         </div>
         <div className="stack">
+          {liveCam && <StreamHealth st={stream} lagS={running ? lag : null} />}
           <Counts live={live} lr={lr} running={running} cfg={cfg} />
           {running && live && <Active live={live} />}
           <div className="card">

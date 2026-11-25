@@ -37,11 +37,12 @@ def crop(img: np.ndarray, xyxy, pad: float = 0.25) -> np.ndarray:
 
 
 class EventEngine:
-    def __init__(self, cfg, camera_id: str, lines_cfg, zone_kinds: dict[str, str]):
+    def __init__(self, cfg, camera_id: str, lines_cfg, zone_kinds: dict[str, set[str] | str]):
         self.cfg, self.cam = cfg, camera_id
         self.limit = None
         self.forbidden = {l.id: l.forbidden_direction for l in lines_cfg if l.forbidden_direction}
-        self.zone_kinds = zone_kinds
+        # zone id -> its kinds (a zone can be e.g. an arm AND a carriageway)
+        self.zone_kinds = {z: {k} if isinstance(k, str) else set(k) for z, k in zone_kinds.items()}
         self.snap_dir = Path(cfg.snapshot_dir) / camera_id
         self.snap_dir.mkdir(parents=True, exist_ok=True)
         self.best_crop: dict[int, tuple[float, np.ndarray]] = {}   # overspeed evidence
@@ -53,6 +54,15 @@ class EventEngine:
         self._prev_small = None
         self._frozen_since: float | None = None
         self._frozen_fired = False
+
+    def reset_tracks(self):
+        """Stream discontinuity: per-track state (call after the open tracks were finalised)."""
+        self.best_crop.clear()
+        self.slow_since.clear()
+        self.stopped_fired.clear()
+        self.ped_fired.clear()
+        self._prev_small = None
+        self._frozen_since, self._frozen_fired = None, False
 
     def set_speed_limit(self, limit_kmh: float, tolerance_kmh: float):
         self.limit = limit_kmh + tolerance_kmh
@@ -75,12 +85,12 @@ class EventEngine:
         carriage = np.zeros(n, bool)
         crossing = np.zeros(n, bool)
         for zid, m in zone_masks.items():
-            k = self.zone_kinds.get(zid)
-            if k == "stop_allowed":
+            ks = self.zone_kinds.get(zid, ())
+            if "stop_allowed" in ks:
                 stop_ok |= m
-            elif k == "carriageway":
+            if "carriageway" in ks:
                 carriage |= m
-            elif k == "crossing":
+            if "crossing" in ks:
                 crossing |= m
         for i in range(n):
             tid, c, s = int(det.tracker_id[i]), str(cls[i]), speeds[i]
@@ -110,10 +120,16 @@ class EventEngine:
         out += self._health(img, ts)
         return out
 
+    # mean thumbnail change below which the image counts as frozen. Dark scenes have little
+    # sensor noise left after the camera's noise reduction, so a static night view looked
+    # "frozen"; there only (near) identical frames count, i.e. a repeating decoder.
+    FROZEN_DIFF, FROZEN_DIFF_DARK, DARK_LEVEL = 0.3, 0.02, 40.0
+
     def _health(self, img, ts) -> list[Event]:
         small = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (64, 36))
+        limit = self.FROZEN_DIFF if float(small.mean()) >= self.DARK_LEVEL else self.FROZEN_DIFF_DARK
         frozen = self._prev_small is not None and \
-            float(np.mean(cv2.absdiff(small, self._prev_small))) < 0.3
+            float(np.mean(cv2.absdiff(small, self._prev_small))) < limit
         self._prev_small = small
         if not frozen:
             self._frozen_since, self._frozen_fired = None, False
@@ -150,17 +166,21 @@ class EventEngine:
     def on_bin(self, line_rows, ts: float) -> list[Event]:
         out = []
         per_line: dict[str, float] = {}
+        sms: dict[str, float | None] = {}             # average speed of the worse direction
         for r in line_rows:
             ci = r.get("congestion_index")
-            if ci is not None:
-                per_line[r["line_id"]] = max(per_line.get(r["line_id"], 0.0), ci)
+            if ci is not None and ci >= per_line.get(r["line_id"], -1.0):
+                per_line[r["line_id"]] = ci
+                sms[r["line_id"]] = r.get("sms_kmh")
         for line, ci in per_line.items():
             if ci > self.cfg.congestion_index:
                 self.cong_run[line] = self.cong_run.get(line, 0) + 1
                 if self.cong_run[line] >= self.cfg.congestion_bins and line not in self.cong_active:
                     self.cong_active.add(line)
+                    s = sms.get(line)
                     out.append(Event(ts, "congestion", None, "warning",
-                                     {"line_id": line, "congestion_index": round(ci, 2)}))
+                                     {"line_id": line, "congestion_index": round(ci, 2),
+                                      "sms_kmh": None if s is None else round(float(s), 1)}))
             else:
                 self.cong_run[line] = 0
                 self.cong_active.discard(line)

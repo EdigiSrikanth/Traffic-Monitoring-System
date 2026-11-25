@@ -8,6 +8,7 @@ const STATUS_STYLE: Record<string, { c: string; label: string; icon: string }> =
   queued: { c: STATUS.warning, label: "Queued", icon: "…" },
   preparing: { c: STATUS.warning, label: "Converting", icon: "…" },
   running: { c: "#3987e5", label: "Processing", icon: "▶" },
+  restarting: { c: STATUS.warning, label: "Restarting", icon: "↻" },
   done: { c: STATUS.good, label: "Done", icon: "✓" },
   failed: { c: STATUS.critical, label: "Failed", icon: "✕" },
 };
@@ -90,4 +91,6 @@ export const ErrorBox = ({ error }: { error: string | null }) => (error ? <div c
 export const EVENT_LABEL: Record<string, string> = {
   overspeed: "Overspeed", wrong_way: "Wrong way", stopped: "Stopped vehicle", congestion: "Congestion",
   pedestrian_on_carriageway: "Pedestrian on road", health: "Camera health", daynight: "Day / night",
+  stream_down: "Stream down", stream_up: "Stream back", stream_gap: "Stream gap (tracking restarted)",
+  data_loss: "Data not stored",
 };

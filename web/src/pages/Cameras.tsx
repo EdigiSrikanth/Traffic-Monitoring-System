@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { CameraRow, api, errorText, fmtBytes, fmtDur, fmtTime, keyStore } from "../api";
+import { CameraRow, PushUrls, api, errorText, fmtBytes, fmtDur, fmtTime, keyStore } from "../api";
+import { PushPanel } from "../components/Live";
 import { ErrorBox, ProgressBar, StatusBadge } from "../components/ui";
 
-const ACTIVE = ["running", "queued", "preparing"];
+const ACTIVE = ["running", "queued", "preparing", "restarting"];
 
 export default function Cameras() {
   const [rows, setRows] = useState<CameraRow[] | null>(null);
@@ -40,6 +41,7 @@ export default function Cameras() {
         <Upload onDone={(id) => nav(`/cameras/${id}/setup`)} />
         <Library onDone={(id) => nav(`/cameras/${id}/setup`)} />
       </div>
+      <LiveStream onDone={(id) => nav(`/cameras/${id}/setup`)} onCreated={load} />
       <ErrorBox error={error} />
       <div className="card mt">
         <h2>All videos</h2>
@@ -67,7 +69,12 @@ export default function Cameras() {
                       <div className="sub">{r.id}</div>
                     </td>
                     <td className="sub">
-                      {m.width ? `${m.width}×${m.height} · ${m.fps} fps · ${fmtDur(m.duration_s)} · ${fmtBytes(m.size_bytes)}` : "–"}
+                      {m.live ? (
+                        <>
+                          <span className="badge" style={{ borderColor: "#e5484d88" }}><span style={{ color: "#e5484d" }}>●</span>Live {m.protocol ?? ""}</span>
+                          {m.width ? <div>{m.width}×{m.height} · {m.fps} fps{m.fps_bogus ? " (normalised)" : ""}</div> : null}
+                        </>
+                      ) : m.width ? `${m.width}×${m.height} · ${m.fps} fps · ${fmtDur(m.duration_s)} · ${fmtBytes(m.size_bytes)}` : "–"}
                       {m.vfr_converted && <div>converted to constant frame rate</div>}
                     </td>
                     <td style={{ minWidth: 150 }}>
@@ -218,6 +225,105 @@ function Library({ onDone }: { onDone: (id: string) => void }) {
       <div className="row">
         <button className="primary" disabled={!sel || busy} onClick={add}>{busy ? "Adding…" : "Add video"}</button>
       </div>
+      <ErrorBox error={error} />
+    </div>
+  );
+}
+
+function LiveStream({ onDone, onCreated }: { onDone: (id: string) => void; onCreated: () => void }) {
+  const [mode, setMode] = useState<"pull" | "push">("pull");
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [transport, setTransport] = useState<"tcp" | "udp">("tcp");
+  const [transcode, setTranscode] = useState("auto");
+  const [busy, setBusy] = useState<"test" | "add" | null>(null);
+  const [probe, setProbe] = useState<any>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [created, setCreated] = useState<{ id: string; push: PushUrls } | null>(null);
+
+  const proto = (() => {
+    const s = url.split("://")[0].toLowerCase();
+    if (!url.includes("://")) return null;
+    if (s.startsWith("http")) return url.toLowerCase().includes(".m3u8") ? "HLS" : url.toLowerCase().includes(".flv") ? "HTTP-FLV" : s.toUpperCase();
+    return s.toUpperCase();
+  })();
+
+  const test = async () => {
+    setBusy("test"); setError(null); setProbe(null);
+    try {
+      setProbe(await api("/api/streams/test", { method: "POST", json: { url, transport } }));
+    } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
+  };
+  const add = async () => {
+    setBusy("add"); setError(null);
+    try {
+      const r = await api<{ id: string; push?: PushUrls }>("/api/streams", { method: "POST",
+        json: { name, mode, url: mode === "pull" ? url : null, transport, transcode } });
+      onCreated();
+      if (r.push) setCreated({ id: r.id, push: r.push });
+      else onDone(r.id);
+    } catch (e) { setError(errorText(e)); } finally { setBusy(null); }
+  };
+
+  return (
+    <div className="card stack mt">
+      <div className="row">
+        <h2 style={{ margin: 0, flex: 1 }}>Add a live stream</h2>
+        <div className="seg" role="group">
+          <button className={mode === "pull" ? "on" : ""} onClick={() => { setMode("pull"); setCreated(null); }}>Camera URL (pull)</button>
+          <button className={mode === "push" ? "on" : ""} onClick={() => { setMode("push"); setProbe(null); }}>Drone / encoder sends to us (push)</button>
+        </div>
+      </div>
+      {created ? (
+        <>
+          <div className="info">Live camera created. Set up the publisher with these details, then press <b>Go live</b>.</div>
+          <PushPanel cam={created.id} push={created.push} onRotated={(p) => setCreated({ ...created, push: p })} />
+          <div className="row">
+            <button className="primary" onClick={() => onDone(created.id)}>Continue to Setup</button>
+            <button onClick={() => { setCreated(null); setName(""); }}>Add another</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="row">
+            <input style={{ flex: 1 }} placeholder="Name (e.g. Junction 4 drone)" value={name} onChange={(e) => setName(e.target.value)} />
+            {mode === "pull" && (
+              <select value={transport} onChange={(e) => setTransport(e.target.value as any)} title="RTSP transport">
+                <option value="tcp">RTSP over TCP</option><option value="udp">RTSP over UDP</option>
+              </select>
+            )}
+            <select value={transcode} onChange={(e) => setTranscode(e.target.value)} title="How the stream is recorded">
+              <option value="auto">Normalise (recommended, fixes DJI streams)</option>
+              <option value="copy">Copy as is (clean H.264 only)</option>
+            </select>
+          </div>
+          {mode === "pull" ? (
+            <>
+              <div className="row">
+                <input style={{ flex: 1, fontFamily: "monospace" }} value={url} onChange={(e) => { setUrl(e.target.value); setProbe(null); }}
+                  placeholder="rtsp://user:pass@camera/stream · rtmp://server/live/key · http://server/live/x.flv · https://…/index.m3u8 · srt://… · udp://…" />
+                {proto && <span className="badge">{proto}</span>}
+                <button onClick={test} disabled={!url || busy !== null}>{busy === "test" ? "Testing…" : "Test connection"}</button>
+                <button className="primary" onClick={add} disabled={!url || busy !== null}>{busy === "add" ? "Adding…" : "Add stream"}</button>
+              </div>
+              {probe && (
+                <div className="sub">
+                  ✓ {probe.protocol} · {probe.codec} · {probe.width}×{probe.height} ·{" "}
+                  {probe.fps_bogus ? `reports ${probe.fps_reported ?? "?"} fps (will be normalised)` : `${probe.fps} fps`}
+                </div>
+              )}
+              <div className="sub">The password in the URL is stored encrypted and never shown again. Addresses on this server itself are refused.</div>
+            </>
+          ) : (
+            <div className="row">
+              <div className="sub" style={{ flex: 1 }}>
+                You get RTMP, RTSP and SRT addresses with a private key for DJI Pilot / Fly (custom RTMP), OBS or a hardware encoder.
+              </div>
+              <button className="primary" onClick={add} disabled={busy !== null}>{busy === "add" ? "Creating…" : "Create push camera"}</button>
+            </div>
+          )}
+        </>
+      )}
       <ErrorBox error={error} />
     </div>
   );

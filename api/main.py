@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import subprocess
+import math
 import secrets
 import shutil
 import time
@@ -33,8 +37,11 @@ from api import media
 from api.jobs import JobManager
 from core.analytics import los_from_vc
 from core.calibration import ViewTransformer
-from core.config import AnalyticsCfg, CalibrationCfg, CameraCfg, ModelCfg, SourceCfg
-from services import store
+from core.config import AnalyticsCfg, CalibrationCfg, CameraCfg, ModelCfg, SourceCfg, StreamCfg
+from core import streams
+from services import mediamtx, retention, secretbox, store
+from services.ingest import LIVE_ROOT, parse_playlist, read_json
+from services.overlay import read_timeline
 
 log = logging.getLogger("api")
 ROOT = store.ROOT
@@ -50,21 +57,48 @@ EXPORTS = {"crossings": "ts", "vehicles": "end_ts", "flow_1m": "bucket", "line_1
 
 jobs: JobManager | None = None
 rds: aioredis.Redis | None = None
+janitor: retention.Janitor | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global jobs, rds
+    global jobs, rds, janitor
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     store.migrate()
-    with store.connect() as c:   # runs interrupted by an API restart are not running any more
-        c.execute("UPDATE cameras SET status='interrupted' WHERE status IN ('running','queued','preparing')")
+    with store.connect() as c:
+        retention.apply_db_retention(c)          # only what .env asks for; default: nothing
+    janitor = retention.Janitor(ROOT).start()
     jobs = JobManager(max_parallel=int(os.getenv("MAX_PARALLEL_JOBS", "1")))
+    _resume_after_restart()
     rds = aioredis.Redis.from_url(os.getenv("REDIS_URL", "redis://127.0.0.1:6392/0"))
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     yield
+    janitor.stop()
     jobs.shutdown()
     await rds.aclose()
+
+
+ACTIVE_STATES = ("running", "queued", "preparing", "restarting")
+
+
+def _resume_after_restart():
+    """Runs do not survive an API restart. Live cameras with `source.autostart` start again
+    (keeping their data); everything else that was running is marked 'interrupted'."""
+    with store.connect() as c:
+        rows = c.execute("SELECT id, config FROM cameras WHERE status = ANY(%s)",
+                         (list(ACTIVE_STATES),)).fetchall()
+    for r in rows:
+        src = (r["config"] or {}).get("source") or {}
+        if src.get("type", "file") != "file" and src.get("autostart"):
+            try:
+                if src.get("type") == "stream":
+                    jobs.submit_ingest(r["id"])
+                jobs.submit_process(r["id"], restart=True, replace=False)
+                log.info("autostart: resumed live camera %s", r["id"])
+                continue
+            except Exception as exc:
+                log.error("autostart of %s failed: %s", r["id"], exc)
+        store.set_status(r["id"], "interrupted")
 
 
 app = FastAPI(title="Traffic AI", version="1.0", lifespan=lifespan)
@@ -73,12 +107,67 @@ app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http
 
 
 # --------------------------------------------------------------------------- auth
-def require_key(request: Request):
+# --- media tokens: <img>/<video>/WebSocket cannot send a header, and the API key in a URL
+# leaks into access logs, browser history and Referer headers with FULL rights. A media token
+# is HMAC-signed, expires, and is only accepted for GET requests and the live WebSocket:
+# a leaked URL gives temporary read-only access, never control.
+TOKEN_TTL_S = int(os.getenv("MEDIA_TOKEN_TTL_S", str(8 * 3600)))   # outlasts a viewing session
+ALLOW_KEY_IN_URL = os.getenv("ALLOW_KEY_IN_URL", "1") == "1"         # transition for open tabs
+
+
+def make_media_token(now: float | None = None, ttl: int = TOKEN_TTL_S) -> tuple[str, int]:
+    exp = int((now or time.time()) + ttl)
+    sig = hmac.new((API_KEY or "").encode(), f"media|{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{exp}.{sig}", exp
+
+
+def check_media_token(token: str, now: float | None = None) -> bool:
+    try:
+        exp_s, sig = token.split(".", 1)
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < (now or time.time()):
+        return False
+    good = hmac.new((API_KEY or "").encode(), f"media|{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+    return secrets.compare_digest(sig, good)
+
+
+def _authorized(headers, query, method: str) -> bool:
     if API_KEY is None:
-        return
-    got = request.headers.get("x-api-key") or request.query_params.get("key")
-    if not got or not secrets.compare_digest(got, API_KEY):
+        return True
+    got = headers.get("x-api-key")
+    if got and secrets.compare_digest(got, API_KEY):
+        return True
+    read_only = method in ("GET", "HEAD", "WEBSOCKET")
+    tok = query.get("token")
+    if tok and read_only and check_media_token(tok):
+        return True
+    k = query.get("key")
+    return bool(k and ALLOW_KEY_IN_URL and secrets.compare_digest(k, API_KEY))
+
+
+def require_key(request: Request):
+    if not _authorized(request.headers, request.query_params, request.method):
         raise HTTPException(401, "missing or wrong API key")
+
+
+class _RedactSecrets(logging.Filter):
+    """Access logs must never contain the key or a token."""
+    _re = re.compile(r"((?:key|token|secret|pass|password)=)[^&\s\"]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = self._re.sub(r"\1***", record.msg)
+        if record.args:
+            record.args = tuple(self._re.sub(r"\1***", a) if isinstance(a, str) else a
+                                for a in record.args)
+        return True
+
+
+# HTTP requests are logged by uvicorn.access, WebSocket handshakes by uvicorn.error
+for _name in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_name).addFilter(_RedactSecrets())
 
 
 auth = [Depends(require_key)]
@@ -92,12 +181,22 @@ def health():
             c.execute("SELECT 1")
     except Exception:
         ok_db = False
-    return {"ok": ok_db, "db": ok_db, "auth": API_KEY is not None}
+    return {"ok": ok_db, "db": ok_db, "auth": API_KEY is not None,
+            "disk_pct": round(retention.disk_pct(ROOT), 1)}
 
 
 @app.get("/api/auth/check", dependencies=auth)
 def auth_check():
     return {"ok": True}
+
+
+@app.post("/api/media-token", dependencies=auth)
+def media_token():
+    """Short-lived, read-only token for URLs that cannot carry a header (img, video, ws)."""
+    if API_KEY is None:
+        return {"token": None, "expires_in": None}
+    tok, exp = make_media_token()
+    return {"token": tok, "expires_in": TOKEN_TTL_S, "expires_at": exp}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -230,9 +329,10 @@ async def list_cameras():
         rows = c.execute("SELECT id, name, source_uri, status, meta, last_run, updated_at, created_at "
                          "FROM cameras ORDER BY created_at DESC NULLS LAST, id").fetchall()
     for r in rows:
+        r["source_uri"] = streams.mask_url(r.get("source_uri") or "")
         if not r.get("meta") or "dji_telemetry" not in r["meta"]:   # older / CLI-created rows
             r["meta"] = await asyncio.to_thread(_fill_meta, r)
-        if r["status"] in ("running", "queued", "preparing"):
+        if r["status"] in ACTIVE_STATES:
             r["progress"] = await _progress(r["id"])
         lr = r.get("last_run") or {}
         r["last_run"] = {k: lr.get(k) for k in ("state", "frames", "processing_fps", "vehicles_finalised",
@@ -241,9 +341,28 @@ async def list_cameras():
     return rows
 
 
+def _public_config(cfg: dict | None) -> dict | None:
+    """A camera config as the dashboard sees it: no encrypted secrets, URL masked."""
+    if not cfg:
+        return cfg
+    cfg = json.loads(json.dumps(cfg))
+    src = cfg.get("source") or {}
+    st = src.get("stream")
+    if st:
+        st.pop("url_enc", None)
+        st["has_push_key"] = bool(st.pop("push_key_enc", None))
+        src["uri"] = streams.mask_url(src.get("uri") or "")
+    return cfg
+
+
+def _is_live(row: dict) -> bool:
+    return ((row.get("config") or {}).get("source") or {}).get("type") == "stream"
+
+
 @app.get("/api/cameras/{cam}", dependencies=auth)
 async def get_camera(cam: str):
     row = _cam_or_404(cam)
+    row["config"] = _public_config(row.get("config"))
     if not row.get("meta") or "dji_telemetry" not in row["meta"]:
         row["meta"] = await asyncio.to_thread(_fill_meta, row)
     row["progress"] = await _progress(cam)
@@ -255,16 +374,50 @@ async def get_camera(cam: str):
 @app.put("/api/cameras/{cam}", dependencies=auth)
 def put_camera(cam: str, body: dict):
     row = _cam_or_404(cam)
-    if row["status"] in ("running", "queued"):
+    if row["status"] in ("running", "queued", "restarting"):
         raise HTTPException(409, "stop the running job before editing the configuration")
     body = {**body, "id": cam}
+    body = _merge_stream_secrets(row.get("config") or {}, body)
     try:
         cfg = CameraCfg.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(422, [{"loc": ".".join(map(str, e["loc"])), "msg": e["msg"]}
                                   for e in exc.errors()])
     store.save_camera(cfg)
-    return json.loads(cfg.model_dump_json())
+    return _public_config(json.loads(cfg.model_dump_json()))
+
+
+def _merge_stream_secrets(stored: dict, body: dict) -> dict:
+    """The dashboard never sees the encrypted URL / push key, so a Setup save must keep them.
+    A NEW url (not the masked one we sent) is validated and encrypted."""
+    old = ((stored.get("source") or {}).get("stream")) or {}
+    src = body.get("source") or {}
+    st = src.get("stream")
+    if st is None or (stored.get("source") or {}).get("type") != "stream":
+        if src.get("type") == "stream" and (stored.get("source") or {}).get("type") != "stream":
+            raise HTTPException(422, "create live cameras with POST /api/streams")
+        return body
+    st = dict(st)
+    st.pop("has_push_key", None)
+    st["push_key_enc"] = old.get("push_key_enc")
+    new_url = st.get("url")
+    if st.get("mode", "pull") == "pull" and new_url and not streams.is_masked(new_url) \
+            and new_url != old.get("url"):
+        try:
+            streams.validate_url(new_url)
+        except streams.StreamURLError as exc:
+            raise HTTPException(422, str(exc))
+        st["url_enc"] = secretbox.encrypt(new_url)
+        st["url"] = streams.mask_url(new_url)
+        st["protocol"] = streams.protocol_label(new_url)
+        src["uri"] = st["url"]
+    else:
+        st["url_enc"] = old.get("url_enc")
+        st["url"] = old.get("url")
+        src["uri"] = (stored.get("source") or {}).get("uri", src.get("uri"))
+    src["stream"] = st
+    body["source"] = src
+    return body
 
 
 @app.delete("/api/cameras/{cam}", dependencies=auth)
@@ -276,6 +429,7 @@ def delete_camera(cam: str):
         c.execute("DELETE FROM cameras WHERE id=%s", (cam,))
     shutil.rmtree(ROOT / "out" / cam, ignore_errors=True)
     shutil.rmtree(ROOT / "media" / "snapshots" / cam, ignore_errors=True)
+    shutil.rmtree(LIVE_ROOT / cam, ignore_errors=True)             # live recordings
     for p in {_video_path(row), ROOT / (row.get("meta") or {}).get("original", "__none__")}:
         if p.exists() and UPLOAD_DIR.resolve() in p.resolve().parents:
             p.unlink()                      # only files we uploaded, never library files
@@ -320,6 +474,8 @@ def register_video(b: RegisterBody):
 @app.get("/api/cameras/{cam}/snapshot", dependencies=auth)
 def snapshot(cam: str, t: float = 0.0):
     row = _cam_or_404(cam)
+    if _is_live(row):
+        return _live_snapshot(cam, row)
     try:
         img = media.grab_frame(_video_path(row), t)
     except Exception as exc:
@@ -419,12 +575,23 @@ async def start(cam: str, b: StartBody | None = None):
     row = _cam_or_404(cam)
     if row["status"] == "preparing":
         raise HTTPException(409, "the video is still being converted to constant frame rate")
+    pct, (_, crit) = retention.disk_pct(ROOT), retention.disk_limits()
+    if pct >= crit:
+        raise HTTPException(507, f"disk is {pct:.0f} % full (limit {crit:.0f} %): free space first")
     try:
-        store.load_camera_cfg(cam)
+        cfg = store.load_camera_cfg(cam)
     except Exception as exc:
         raise HTTPException(422, f"configuration invalid: {exc}")
+    live = cfg.source.type != "file"
     try:
-        job = jobs.submit_process(cam, b.start_s if b else None, b.end_s if b else None)
+        if cfg.source.type == "stream":       # record (ingest) + analyse (worker)
+            ing = jobs.get(cam, "ingest")
+            if not (ing and ing.state in ("queued", "running")):
+                jobs.submit_ingest(cam)
+        # live: restart after crashes/hangs, and never wipe the camera's history on a start
+        job = jobs.submit_process(cam, None if live or not b else b.start_s,
+                                  None if live or not b else b.end_s,
+                                  restart=live, replace=not live)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc))
     await rds.delete(f"progress:{cam}")
@@ -459,31 +626,43 @@ def list_jobs():
 _CHUNK_RE = re.compile(r"^c\d{5}\.json\.gz$")
 
 
-def _overlay_dir(cam: str) -> Path:
-    return ROOT / "out" / cam / "overlay"
+_SID_RE = re.compile(r"^\d{8}-\d{6}$")
+
+
+def _overlay_dir(cam: str, session: str | None = None) -> Path:
+    """Files: out/<cam>/overlay. Live: out/<cam>/sessions/<sid>/overlay (default: latest)."""
+    if session is None:
+        cur = read_json(LIVE_ROOT / cam / "current.json")
+        if cur is None:
+            return ROOT / "out" / cam / "overlay"
+        session = cur["session"]
+    if not _SID_RE.match(session):
+        raise HTTPException(400, "bad session id")
+    return ROOT / "out" / cam / "sessions" / session / "overlay"
 
 
 @app.get("/api/cameras/{cam}/overlay/index", dependencies=auth)
-def overlay_index(cam: str):
-    p = _overlay_dir(cam) / "index.json"
+def overlay_index(cam: str, session: str | None = None):
+    p = _overlay_dir(cam, session) / "index.json"
     if not p.exists():
         raise HTTPException(404, "no overlay yet: process the video first")
     return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/cameras/{cam}/overlay/timeline", dependencies=auth)
-def overlay_timeline(cam: str):
-    p = _overlay_dir(cam) / "timeline.json"
-    if not p.exists():
+def overlay_timeline(cam: str, session: str | None = None):
+    tl = read_timeline(_overlay_dir(cam, session))
+    if tl is None:
         raise HTTPException(404, "no overlay yet")
-    return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
+    return Response(json.dumps(tl, separators=(",", ":"), default=str), media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/cameras/{cam}/overlay/chunk/{name}", dependencies=auth)
-def overlay_chunk(cam: str, name: str):
+def overlay_chunk(cam: str, name: str, session: str | None = None):
     if not _CHUNK_RE.match(name):
         raise HTTPException(400, "bad chunk name")
-    p = _overlay_dir(cam) / name
+    p = _overlay_dir(cam, session) / name
     if not p.exists():
         raise HTTPException(404, "chunk not ready")
     # stored gzipped; the browser inflates it (no CPU spent re-compressing on the server)
@@ -502,7 +681,10 @@ def burned_in_video(cam: str):
 
 @app.get("/api/cameras/{cam}/source", dependencies=auth)
 def source_video(cam: str):
-    p = _video_path(_cam_or_404(cam))
+    row = _cam_or_404(cam)
+    if _is_live(row):
+        raise HTTPException(404, "live camera: play /api/cameras/{cam}/live/<session>/index.m3u8")
+    p = _video_path(row)
     if not p.exists():
         raise HTTPException(404, "source video missing")
     return FileResponse(p, media_type="video/mp4")
@@ -517,33 +699,360 @@ def get_file(path: str):
     return FileResponse(p)
 
 
+# --------------------------------------------------------------------------- live streams
+class StreamTestBody(BaseModel):
+    url: str
+    transport: str = "tcp"
+
+
+class StreamCreateBody(BaseModel):
+    name: str = ""
+    mode: str = "pull"                 # pull | push
+    url: str | None = None             # pull only
+    transport: str = "tcp"
+    transcode: str = "auto"
+    autostart: bool = False
+
+
+def _public_host(request: Request) -> str:
+    return os.getenv("PUBLIC_HOST") or request.url.hostname or "localhost"
+
+
+@app.post("/api/streams/test", dependencies=auth)
+async def stream_test(b: StreamTestBody):
+    """Probe a live URL before adding it: protocol, codec, size, frame rate, or why not."""
+    try:
+        return await asyncio.to_thread(streams.probe_stream, b.url.strip(), b.transport)
+    except streams.StreamURLError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/streams", dependencies=auth)
+async def stream_create(b: StreamCreateBody, request: Request):
+    """Add a live camera. Pull: the URL is validated and probed first (nothing is created for
+    a URL that cannot work). Push: a random key is created; the reply carries the publish URLs."""
+    if b.mode not in ("pull", "push"):
+        raise HTTPException(400, "mode must be pull or push")
+    if b.transport not in ("tcp", "udp") or b.transcode not in ("auto", "copy", "x264", "nvenc"):
+        raise HTTPException(400, "bad transport or transcode")
+    meta: dict = {"live": True, "dji_telemetry": False}
+    if b.mode == "pull":
+        url = (b.url or "").strip()
+        try:
+            info = await asyncio.to_thread(streams.probe_stream, url, b.transport)
+        except streams.StreamURLError as exc:
+            raise HTTPException(400, str(exc))
+        meta |= {"width": info["width"], "height": info["height"], "fps": info["fps"] or 25.0,
+                 "codec": info["codec"], "fps_bogus": info["fps_bogus"], "protocol": info["protocol"]}
+        name = b.name or urlsplit_host(url)
+    else:
+        name = b.name or "push stream"
+    cam_id = _slug(name)
+    st = StreamCfg(mode=b.mode, transport=b.transport, transcode=b.transcode)
+    key = None
+    if b.mode == "pull":
+        st.url_enc, st.url = secretbox.encrypt(url), streams.mask_url(url)
+        st.protocol = meta["protocol"]
+        uri = st.url
+    else:
+        key = mediamtx.new_push_key()
+        st.push_key_enc = secretbox.encrypt(key)
+        st.protocol = "PUSH"
+        uri = f"push://{mediamtx.path_for(cam_id)}"
+        meta["protocol"] = "PUSH"
+    cfg = CameraCfg(id=cam_id, name=name, model=ModelCfg(weights=DEFAULT_WEIGHTS),
+                    source=SourceCfg(type="stream", uri=uri, stream=st, autostart=b.autostart))
+    store.save_camera(cfg, meta=meta, status="idle")
+    out = {"id": cam_id, "meta": meta}
+    if key:
+        out["push"] = mediamtx.push_urls(cam_id, key, _public_host(request))
+    return out
+
+
+def urlsplit_host(url: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return f"{streams.protocol_label(url)} {urlsplit(url).hostname}"
+    except ValueError:
+        return "stream"
+
+
+def _stream_cfg(cam: str) -> tuple[dict, CameraCfg]:
+    row = _cam_or_404(cam)
+    if not _is_live(row):
+        raise HTTPException(400, "not a live camera")
+    return row, CameraCfg.model_validate(row["config"])
+
+
+@app.get("/api/cameras/{cam}/stream", dependencies=auth)
+def stream_status(cam: str, request: Request):
+    """Ingest state (connecting / live / reconnecting / waiting / disk_full / stopped), the
+    current session, push URLs (push cameras) and MediaMTX state."""
+    row, cfg = _stream_cfg(cam)
+    st = read_json(LIVE_ROOT / cam / "status.json") or {"state": "stopped"}
+    ing = jobs.get(cam, "ingest")
+    out = {"status": st, "ingest_job": ing.info() if ing else None,
+           "mode": cfg.source.stream.mode, "protocol": cfg.source.stream.protocol,
+           "url": cfg.source.stream.url}
+    if cfg.source.stream.mode == "push":
+        if cfg.source.stream.push_key_enc:
+            key = secretbox.decrypt(cfg.source.stream.push_key_enc)
+            out["push"] = mediamtx.push_urls(cam, key, _public_host(request))
+        out["mediamtx"] = mediamtx.status()
+    return out
+
+
+@app.post("/api/cameras/{cam}/stream/key", dependencies=auth)
+def stream_rotate_key(cam: str, request: Request):
+    """New publish key for a push camera (the old one stops working for new connections)."""
+    row, cfg = _stream_cfg(cam)
+    if cfg.source.stream.mode != "push":
+        raise HTTPException(400, "only push cameras have a key")
+    key = mediamtx.new_push_key()
+    cfg.source.stream.push_key_enc = secretbox.encrypt(key)
+    store.save_camera(cfg)
+    return {"push": mediamtx.push_urls(cam, key, _public_host(request))}
+
+
+def _sessions(cam: str) -> list[dict]:
+    base = LIVE_ROOT / cam
+    out = []
+    for d in sorted(base.glob("*/session.json"), reverse=True):
+        s = read_json(d)
+        if not s or not s.get("runs"):
+            continue
+        last = s["runs"][-1]
+        out.append({"session": s["session"], "created": s.get("created"), "ended": s.get("ended", False),
+                    "runs": len(s["runs"]), "fps": s.get("fps"),
+                    "duration_s": round(last["offset_s"] + last.get("duration_s", 0.0), 1),
+                    "recorded_s": round(sum(r.get("duration_s", 0.0) for r in s["runs"]), 1)})
+    return out
+
+
+@app.get("/api/cameras/{cam}/sessions", dependencies=auth)
+def stream_sessions(cam: str):
+    _stream_cfg(cam)
+    return _sessions(cam)
+
+
+def _session_or_404(cam: str, sid: str) -> tuple[Path, dict]:
+    if not _SID_RE.match(sid):
+        raise HTTPException(400, "bad session id")
+    sdir = LIVE_ROOT / cam / sid
+    s = read_json(sdir / "session.json")
+    if s is None:
+        raise HTTPException(404, "no such session")
+    return sdir, s
+
+
+@app.get("/api/cameras/{cam}/live/{sid}/index.m3u8", dependencies=auth)
+def live_playlist(cam: str, sid: str, request: Request):
+    """One playlist over every run of the session (EXT-X-DISCONTINUITY between connections).
+    The browser plays exactly the segments the AI reads; `timemap` maps its time to session
+    time. Segment URLs carry the caller's media token (hls.js fetches them without headers)."""
+    _cam_or_404(cam)
+    sdir, s = _session_or_404(cam, sid)
+    tok = request.query_params.get("token")
+    q = f"?token={tok}" if tok else ""
+    lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-PLAYLIST-TYPE:EVENT",
+             f"#EXT-X-TARGETDURATION:{int(math.ceil(s.get('segment_s', 2.0))) + 1}",
+             "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    all_ended = True
+    for i, run in enumerate(s["runs"]):
+        pl = parse_playlist(sdir / run["dir"] / "index.m3u8")
+        if not pl["segments"]:
+            continue
+        if i:
+            lines.append("#EXT-X-DISCONTINUITY")
+        for name, dur, _ in pl["segments"]:
+            lines += [f"#EXTINF:{dur:.6f},", f"{run['dir']}/{name}{q}"]
+        all_ended = all_ended and (pl["ended"] or run.get("ended", False))
+    if s.get("ended") and all_ended:
+        lines.append("#EXT-X-ENDLIST")
+    return Response("\n".join(lines) + "\n", media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-cache"})
+
+
+_RUN_RE = re.compile(r"^run_\d{3}$")
+
+
+@app.get("/api/cameras/{cam}/live/{sid}/{run}/{seg}", dependencies=auth)
+def live_segment(cam: str, sid: str, run: str, seg: str):
+    sdir, _ = _session_or_404(cam, sid)
+    if not _RUN_RE.match(run) or not re.match(r"^seg_\d{6}\.ts$", seg):
+        raise HTTPException(400, "bad segment name")
+    p = sdir / run / seg
+    if not p.exists():
+        raise HTTPException(404, "segment not ready")
+    return FileResponse(p, media_type="video/mp2t", headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/cameras/{cam}/live/{sid}/timemap", dependencies=auth)
+def live_timemap(cam: str, sid: str):
+    """Player time -> session time. Run i plays from `play_start` (sum of the durations of the
+    runs before it in the playlist) and starts at session time `offset_s`; inside a run both
+    clocks advance together. Session time is what the overlay frames are keyed by."""
+    sdir, s = _session_or_404(cam, sid)
+    out, play = [], 0.0
+    for run in s["runs"]:
+        pl = parse_playlist(sdir / run["dir"] / "index.m3u8")
+        dur = sum(d for _, d, _ in pl["segments"])
+        if not pl["segments"]:
+            continue
+        out.append({"run": run["dir"], "play_start": round(play, 6), "offset_s": run["offset_s"],
+                    "duration_s": round(dur, 6)})
+        play += dur
+    return {"session": sid, "fps": s.get("fps"), "ended": s.get("ended", False), "runs": out}
+
+
+def _live_snapshot(cam: str, row: dict) -> Response:
+    """Setup needs a frame to draw on: the newest recorded segment, else one frame grabbed
+    from the camera itself (pull) — never a frame from another source."""
+    cur = read_json(LIVE_ROOT / cam / "current.json")
+    if cur:
+        sdir = LIVE_ROOT / cam / cur["session"]
+        segs = sorted(sdir.glob("run_*/seg_*.ts"))
+        for seg in reversed(segs[-3:]):
+            try:
+                img = media.grab_frame(seg, 0.0)
+                return Response(media.jpeg(img), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+            except Exception:
+                continue
+    cfg = CameraCfg.model_validate(row["config"])
+    st = cfg.source.stream
+    if st.mode == "push":
+        raise HTTPException(409, "no video yet: start the camera and publish to it, then try again")
+    url = secretbox.decrypt(st.url_enc)
+    try:
+        streams.validate_url(url)
+        r = subprocess.run(["ffmpeg", "-v", "error", *streams.input_args(url, st.transport, 8.0), "-i", url,
+                            "-frames:v", "1", "-f", "image2", "-vcodec", "mjpeg", "pipe:1"],
+                           capture_output=True, timeout=25)
+    except (subprocess.TimeoutExpired, streams.StreamURLError) as exc:
+        raise HTTPException(504, f"no frame from the camera: {streams.mask_url(str(exc))}")
+    if r.returncode != 0 or not r.stdout:
+        raise HTTPException(502, "no frame from the camera: " +
+                            streams.mask_url((r.stderr or b"").decode(errors="replace").strip()[-200:]))
+    return Response(r.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/internal/mediamtx-auth", include_in_schema=False)
+async def mediamtx_auth(request: Request):
+    """MediaMTX HTTP auth hook (our own instance, see services/mediamtx.py). Only answers this
+    machine, and only with the shared secret from the generated config."""
+    if not (request.client and mediamtx._local(request.client.host)):
+        raise HTTPException(403, "local only")
+    got = request.query_params.get("secret", "")
+    if not secrets.compare_digest(got, mediamtx.hook_secret()):
+        raise HTTPException(403, "bad secret")
+    req = await request.json()
+
+    def key_for(cam_id: str) -> str | None:
+        row = store.get_camera_row(cam_id)
+        st = (((row or {}).get("config") or {}).get("source") or {}).get("stream") or {}
+        if st.get("mode") != "push" or not st.get("push_key_enc"):
+            return None
+        return secretbox.decrypt(st["push_key_enc"])
+
+    ok, why = await asyncio.to_thread(mediamtx.authorize, req, key_for)
+    if not ok:
+        log.warning("MediaMTX %s on %r from %s refused: %s", req.get("action"), req.get("path"),
+                    req.get("ip"), why)
+        raise HTTPException(401, why)
+    return {"ok": True}
+
+
+class LiveHub:
+    """One Redis subscription per camera, fanned out to every viewer (it used to be one
+    subscription per browser tab). Slow viewers lose their oldest messages, never block."""
+
+    def __init__(self):
+        self.subs: dict[str, set[asyncio.Queue]] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+
+    def join(self, cam: str) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=50)
+        self.subs.setdefault(cam, set()).add(q)
+        if cam not in self.tasks or self.tasks[cam].done():
+            self.tasks[cam] = asyncio.create_task(self._pump(cam))
+        return q
+
+    def leave(self, cam: str, q: asyncio.Queue):
+        qs = self.subs.get(cam)
+        if qs is None:
+            return
+        qs.discard(q)
+        if not qs:
+            self.subs.pop(cam, None)
+            t = self.tasks.pop(cam, None)
+            if t:
+                t.cancel()
+
+    async def _pump(self, cam: str):
+        ps = rds.pubsub()
+        await ps.subscribe(f"live:{cam}")
+        try:
+            while cam in self.subs:
+                try:
+                    msg = await ps.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                except Exception as exc:          # Redis restart: back off, resubscribe
+                    log.warning("live hub %s: %s", cam, exc)
+                    await asyncio.sleep(2)
+                    continue
+                if not (msg and msg["type"] == "message"):
+                    continue
+                text = json.dumps({"kind": "live", **json.loads(msg["data"])})
+                for q in list(self.subs.get(cam, ())):
+                    if q.full():
+                        q.get_nowait()             # drop the oldest for a slow viewer
+                    q.put_nowait(text)
+        finally:
+            try:
+                await ps.unsubscribe(f"live:{cam}")
+                await ps.aclose()
+            except Exception:
+                pass
+
+
+hub = LiveHub()
+_state_cache: dict[str, tuple[float, str]] = {}
+
+
+async def _cam_state(cam: str) -> str:
+    """Progress + status for the socket, computed at most once per second per camera
+    however many viewers are connected (was one DB query per viewer per second)."""
+    hit = _state_cache.get(cam)
+    if hit and time.monotonic() - hit[0] < 1.0:
+        return hit[1]
+    prog = await _progress(cam)
+    row = await asyncio.to_thread(store.get_camera_row, cam)
+    text = json.dumps({"kind": "progress", "progress": prog,
+                       "status": row["status"] if row else None}, default=str)
+    _state_cache[cam] = (time.monotonic(), text)
+    return text
+
+
 @app.websocket("/ws/live/{cam}")
 async def ws_live(ws: WebSocket, cam: str):
-    if API_KEY is not None:
-        k = ws.query_params.get("key")
-        if not k or not secrets.compare_digest(k, API_KEY):
-            await ws.close(code=4401)
-            return
+    if not _authorized(ws.headers, ws.query_params, "WEBSOCKET"):
+        await ws.close(code=4401)
+        return
     await ws.accept()
-    ps = rds.pubsub()
-    await ps.subscribe(f"live:{cam}")
+    q = hub.join(cam)
     last_prog = 0.0
     try:
         while True:
-            msg = await ps.get_message(ignore_subscribe_messages=True, timeout=1.0)
-            if msg and msg["type"] == "message":
-                await ws.send_text(json.dumps({"kind": "live", **json.loads(msg["data"])}))
+            try:
+                await ws.send_text(await asyncio.wait_for(q.get(), timeout=1.0))
+            except asyncio.TimeoutError:
+                pass
             if time.monotonic() - last_prog >= 1.0:
                 last_prog = time.monotonic()
-                prog = await _progress(cam)
-                row = await asyncio.to_thread(store.get_camera_row, cam)
-                await ws.send_text(json.dumps({"kind": "progress", "progress": prog,
-                                               "status": row["status"] if row else None}, default=str))
+                await ws.send_text(await _cam_state(cam))
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
-        await ps.unsubscribe(f"live:{cam}")
-        await ps.aclose()
+        hub.leave(cam, q)
 
 
 # --------------------------------------------------------------------------- analytics

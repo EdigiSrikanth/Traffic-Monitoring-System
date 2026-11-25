@@ -1,7 +1,13 @@
 // Plays the ORIGINAL video and draws the AI results on a canvas on top, frame-exact
 // (requestVideoFrameCallback). The server sends numbers only; all drawing happens here.
+//
+// Live cameras: the player plays the recorded session's HLS playlist (hls.js), i.e. the very
+// segments the AI read. The UI works in SESSION time (what overlay frames are keyed by); the
+// server's timemap converts at the video element: inside a run, session time = run offset +
+// (player time - run's play start). Outages are gaps in session time. Verified frame-exact in
+// headless Chrome across a reconnect.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, errorText, fmtNum, withKey } from "../api";
+import { api, ApiError, errorText, fmtNum, TimeMap, withKey } from "../api";
 import { classColor, sortClasses, STATUS } from "../colors";
 import { DEFAULT_LAYERS, drawOverlay, hitTest, Layers, visibleRows } from "../overlay/draw";
 import { canExport, exportVideo } from "../overlay/export";
@@ -16,6 +22,7 @@ const LAYER_KEYS: [keyof Layers, string][] = [
 const MARK: Record<string, string> = {
   overspeed: STATUS.critical, wrong_way: STATUS.serious, pedestrian_on_carriageway: STATUS.serious,
   stopped: STATUS.warning, congestion: STATUS.warning, health: "#8f8e86", daynight: "#9085e9",
+  stream_gap: "#8f8e86", stream_down: STATUS.critical, data_loss: STATUS.critical,
 };
 
 const loadLayers = (): Layers => {
@@ -31,8 +38,8 @@ const clock = (s: number) => {
   return `${m}:${r.toFixed(1).padStart(4, "0")}`;
 };
 
-export default function OverlayPlayer({ cam, name, running, version }: {
-  cam: string; name: string; running: boolean; version: string;
+export default function OverlayPlayer({ cam, name, running, version, session }: {
+  cam: string; name: string; running: boolean; version: string; session?: string | null;
 }) {
   const vid = useRef<HTMLVideoElement>(null);
   const cvs = useRef<HTMLCanvasElement>(null);
@@ -48,7 +55,16 @@ export default function OverlayPlayer({ cam, name, running, version }: {
   const [sel, setSel] = useState<number | null>(null);
   const [tick, setTick] = useState(0);                         // re-render when chunks/timeline arrive
   const [exp, setExp] = useState<{ frac: number; ctl: AbortController } | null>(null);
+  // the <video> element itself: it is re-created when the player switches views (e.g. from
+  // "waiting for the first results" to the player), and hls.js must attach to the new one
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  const setVid = useCallback((el: HTMLVideoElement | null) => { vid.current = el; setVideoEl(el); }, []);
+  const [tm, setTm] = useState<TimeMap | null>(null);         // live: player time <-> session time
+  const [follow, setFollow] = useState(true);                 // live: stay at the newest results
+  const [held, setHeld] = useState(false);                    // live: paused, waiting for the AI
   const lastT = useRef(0);
+  const tmRef = useRef<TimeMap | null>(null);
+  tmRef.current = tm;
   const layersRef = useRef(layers);
   const selRef = useRef(sel);
   layersRef.current = layers;
@@ -59,7 +75,7 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     let dead = false;
     setStore(null);
     setMissing(false);
-    OverlayStore.open(cam).then((s) => {
+    OverlayStore.open(cam, session).then((s) => {
       if (dead) return;
       s.onLoad = () => setTick((x) => x + 1);
       setStore(s);
@@ -70,16 +86,17 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     });
     return () => { dead = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cam, version]);
+  }, [cam, version, session]);
 
   useEffect(() => {
     if (!running && (!store || store.idx.done)) return;
+    const q = session ? `?session=${encodeURIComponent(session)}` : "";
     const iv = window.setInterval(async () => {
       try {
         if (!store) {
-          const idx = await api<OverlayIndex>(`/api/cameras/${cam}/overlay/index`).catch(() => null);
+          const idx = await api<OverlayIndex>(`/api/cameras/${cam}/overlay/index${q}`).catch(() => null);
           if (idx) {
-            const s = await OverlayStore.open(cam);
+            const s = await OverlayStore.open(cam, session);
             s.onLoad = () => setTick((x) => x + 1);
             setMissing(false);
             setStore(s);
@@ -89,18 +106,71 @@ export default function OverlayPlayer({ cam, name, running, version }: {
         await store.refresh();
         setTick((x) => x + 1);
       } catch { /* next poll */ }
-    }, 3000);
+    }, session ? 1000 : 3000);                                 // live: 2 s chunks, poll faster
     return () => clearInterval(iv);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running, store, cam]);
+  }, [running, store, cam, session]);
+
+  // ---- live: the session's timemap (grows as the ingest records)
+  useEffect(() => {
+    setTm(null);
+    if (!session) return;
+    let dead = false;
+    const get = () => api<TimeMap>(`/api/cameras/${cam}/live/${session}/timemap`)
+      .then((m) => { if (!dead) setTm(m); }).catch(() => {});
+    get();
+    const iv = window.setInterval(() => { if (!tmRef.current?.ended) get(); }, 2000);
+    return () => { dead = true; clearInterval(iv); };
+  }, [cam, session]);
+
+  // ---- live: play the session playlist with hls.js (Safari: native HLS)
+  useEffect(() => {
+    const v = videoEl;
+    if (!v || !session) return;
+    const url = withKey(`/api/cameras/${cam}/live/${session}/index.m3u8`);
+    let hls: any = null, dead = false;
+    import("hls.js").then(({ default: Hls }) => {
+      if (dead) return;
+      if (Hls.isSupported()) {
+        hls = new Hls({ startPosition: 0, maxBufferLength: 20, backBufferLength: 60 });
+        hls.on(Hls.Events.ERROR, (_: unknown, d: any) => {
+          if (d.fatal) setErr(`Video stream error: ${d.details}`);
+        });
+        hls.loadSource(url);
+        hls.attachMedia(v);
+      } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
+        v.src = url;
+      } else setErr("This browser cannot play the live video (no Media Source Extensions).");
+    });
+    return () => { dead = true; hls?.destroy(); };
+  }, [cam, session, videoEl]);
 
   useEffect(() => { localStorage.setItem("traffic-ai-layers", JSON.stringify(layers)); }, [layers]);
   useEffect(() => { if (vid.current) vid.current.playbackRate = speed; }, [speed]);
 
+  // ---- player time <-> session time (identity for files)
+  const toSession = useCallback((p: number) => {
+    const m = tmRef.current;
+    if (!session || !m || !m.runs.length) return p;
+    let r = m.runs[0];
+    for (const x of m.runs) if (p + 1e-6 >= x.play_start) r = x;
+    return r.offset_s + (p - r.play_start);
+  }, [session]);
+  const toPlay = useCallback((st: number) => {
+    const m = tmRef.current;
+    if (!session || !m || !m.runs.length) return st;
+    let r = m.runs[0];
+    for (const x of m.runs) if (st + 1e-6 >= x.offset_s) r = x;
+    const into = Math.min(Math.max(0, st - r.offset_s), r.duration_s);   // in an outage: next run
+    return r.play_start + (st >= r.offset_s + r.duration_s && r !== m.runs[m.runs.length - 1]
+      ? r.duration_s : into);
+  }, [session]);
+
   // ---- drawing
-  const draw = useCallback((mediaTime: number) => {
+  const draw = useCallback((playTime: number) => {
     const c = cvs.current, s = store;
     if (!c || !s) return;
+    const mediaTime = toSession(playTime);                 // overlay frames are keyed by session time
     lastT.current = mediaTime;
     const rect = c.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
@@ -119,14 +189,20 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     const card = Math.min(1, Math.max(0.85, rect.width / 1100));
     drawOverlay({ ctx, store: s, frame, t: mediaTime, u: 1 / scale, pu: card / scale, layers: layersRef.current,
       selected: selRef.current });
-  }, [store]);
+  }, [store, toSession]);
 
   useEffect(() => {
     const v = vid.current;
     if (!v || !store) return;
     let h = 0, alive = true, shown = -1;
-    const report = (x: number) => {               // the time readout: ~8 updates a second is plenty
+    const report = (p: number) => {               // the time readout: ~8 updates a second is plenty
+      const x = toSession(p);
       if (Math.abs(x - shown) >= 0.12 || v.paused) { shown = x; setT(x); }
+      // live: never run ahead of the AI — hold at the processed edge until results arrive
+      if (session && !v.paused && x > store.idx.processed_until_s + 0.05 && !store.idx.done) {
+        v.pause();
+        setHeld(true);
+      }
     };
     const rvfc = (v as any).requestVideoFrameCallback?.bind(v);
     if (rvfc) {
@@ -154,16 +230,45 @@ export default function OverlayPlayer({ cam, name, running, version }: {
       rvfc ? (v as any).cancelVideoFrameCallback?.(h) : cancelAnimationFrame(h);
       ro.disconnect();
     };
-  }, [store, draw]);
+  }, [store, draw, toSession, session]);
+
+  // live: resume when the AI has caught up; when following, jump to the newest results
+  useEffect(() => {
+    const v = vid.current;
+    if (!session || !store || !v) return;
+    const edge = store.idx.processed_until_s;
+    if (held && edge > lastT.current + 1.0) {
+      setHeld(false);
+      v.play().catch(() => {});
+    } else if (follow && !held && v.paused && edge > 0 && tm && edge - lastT.current > 6) {
+      v.currentTime = toPlay(Math.max(0, edge - 2));
+      v.play().catch(() => {});
+    }
+  }, [tick, store, session, held, follow, tm, toPlay]);
 
   useEffect(() => { draw(lastT.current); }, [layers, sel, draw, tick]);
 
   // ---- controls
-  const seek = (s: number) => {
+  const seek = (s: number) => {                     // s: session time (= video time for files)
     const v = vid.current;
     if (!v) return;
+    if (session) {
+      setFollow(false);
+      setHeld(false);
+      v.currentTime = Math.max(0, toPlay(s));
+      setT(s);
+      return;
+    }
     v.currentTime = Math.max(0, Math.min(s, (v.duration || dur) - 0.001));
     setT(v.currentTime);
+  };
+  const goLive = () => {
+    const v = vid.current;
+    if (!v || !store) return;
+    setFollow(true);
+    setHeld(false);
+    v.currentTime = toPlay(Math.max(0, store.idx.processed_until_s - 2));
+    v.play().catch(() => {});
   };
   const step = (n: number) => {
     const v = vid.current;
@@ -227,6 +332,14 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [store, store?.tl.events.length]);
 
+  if (missing && session)
+    return (
+      <>
+        <h2>Live video</h2>
+        <div className="empty">{running ? "Waiting for the first results (the first 2 seconds of video)…" : "No results for this session."}</div>
+        <ErrorBox error={err} />
+      </>
+    );
   if (missing)
     return (
       <>
@@ -240,7 +353,10 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     );
 
   const idx = store?.idx;
-  const D = dur || (idx ? idx.processed_until_s : 0);
+  const lastRun = tm?.runs[tm.runs.length - 1];
+  const D = session ? (lastRun ? lastRun.offset_s + lastRun.duration_s : idx?.processed_until_s ?? 0)
+    : dur || (idx ? idx.processed_until_s : 0);
+  const behind = session && idx && !idx.done ? Math.max(0, D - t) : 0;
   const doneFrac = idx && D ? Math.min(1, idx.processed_until_s / D) : 0;
   const startFrac = idx && D ? idx.start_s / D : 0;
 
@@ -248,8 +364,15 @@ export default function OverlayPlayer({ cam, name, running, version }: {
     <div className="player">
       <div className="row" style={{ marginBottom: 10 }}>
         <h2 style={{ margin: 0, flex: 1 }}>
-          Processed video
-          {idx && !idx.done && <span className="sub" style={{ marginLeft: 8, fontWeight: 400 }}>processing… {fmtNum(idx.processed_until_s, 0)} s ready</span>}
+          {session ? "Live video" : "Processed video"}
+          {session && idx && !idx.done && (
+            <button className={`chip ${follow && !held ? "on danger" : ""}`} style={{ marginLeft: 10 }} onClick={goLive}
+              title="Jump to the newest analysed video">
+              ● LIVE{behind > 0.5 ? ` · ${fmtNum(behind, 1)} s behind` : ""}
+            </button>
+          )}
+          {held && <span className="sub" style={{ marginLeft: 8, fontWeight: 400 }}>waiting for AI results…</span>}
+          {!session && idx && !idx.done && <span className="sub" style={{ marginLeft: 8, fontWeight: 400 }}>processing… {fmtNum(idx.processed_until_s, 0)} s ready</span>}
         </h2>
         <div className="seg" role="group" aria-label="Playback speed">
           {SPEEDS.map((v) => (
@@ -263,8 +386,8 @@ export default function OverlayPlayer({ cam, name, running, version }: {
             <button className="small" onClick={() => exp.ctl.abort()}>Cancel</button>
           </div>
         ) : (
-          <button className="primary" onClick={download} disabled={!store || !canExport() || !idx?.processed_until_s}
-            title={canExport() ? "Built in your browser with the overlay, at the selected speed" : "Needs a browser with WebCodecs (Chrome, Edge, Safari 16.4+)"}>
+          <button className="primary" onClick={download} disabled={!store || !canExport() || !idx?.processed_until_s || !!session}
+            title={session ? "Downloads of live recordings come in a later phase" : canExport() ? "Built in your browser with the overlay, at the selected speed" : "Needs a browser with WebCodecs (Chrome, Edge, Safari 16.4+)"}>
             Download {speed}×
           </button>
         )}
@@ -272,7 +395,7 @@ export default function OverlayPlayer({ cam, name, running, version }: {
 
       <div ref={stage} className="stage" tabIndex={0} onKeyDown={onKey}
         style={{ aspectRatio: idx ? `${idx.width} / ${idx.height}` : "16 / 9" }}>
-        <video ref={vid} preload="auto" playsInline muted src={withKey(`/api/cameras/${cam}/source`)}
+        <video ref={setVid} preload="auto" playsInline muted src={session ? undefined : withKey(`/api/cameras/${cam}/source`)}
           onLoadedMetadata={(e) => { setDur(e.currentTarget.duration); e.currentTarget.playbackRate = speed; }}
           onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />
         <canvas ref={cvs} onClick={onCanvasClick} />

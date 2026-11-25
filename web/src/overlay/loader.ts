@@ -10,8 +10,9 @@ export interface OverlayIndex {
   version: number; camera_id: string; fps: number; width: number; height: number; chunk_frames: number;
   base_time: string; limit_kmh: number | null; speed_note: string; speed_short?: string; speed_source?: string;
   lines: { id: string; points: [number, number][]; in_label: string; out_label: string; forbidden: string | null }[];
-  zones: { id: string; polygon: [number, number][]; kind: string }[];
+  zones: { id: string; polygon: [number, number][]; kind: string; kinds?: string[] }[];
   classes: string[]; chunks: number[]; start_s: number; processed_until_s: number; done: boolean;
+  live?: boolean; session?: string;
 }
 
 export type Crossing = [number, string, "in" | "out", string, number, number | null]; // t line dir cls tid kmh
@@ -32,21 +33,26 @@ export class OverlayStore {
   private countCache: { k: number; v: Counts } | null = null;
   onLoad: () => void = () => {};
 
-  constructor(private cam: string, idx: OverlayIndex) {
+  // live cameras: one overlay per recorded session (?session=...); files: none
+  private q: string;
+
+  constructor(private cam: string, idx: OverlayIndex, session?: string | null) {
     this.idx = idx;
+    this.q = session ? `?session=${encodeURIComponent(session)}` : "";
   }
 
-  static async open(cam: string) {
-    const idx = await api<OverlayIndex>(`/api/cameras/${cam}/overlay/index`);
-    const s = new OverlayStore(cam, idx);
+  static async open(cam: string, session?: string | null) {
+    const q = session ? `?session=${encodeURIComponent(session)}` : "";
+    const idx = await api<OverlayIndex>(`/api/cameras/${cam}/overlay/index${q}`);
+    const s = new OverlayStore(cam, idx, session);
     await s.refresh(idx);
     return s;
   }
 
   /** Re-read index + timeline (while a job is still running). */
   async refresh(idx?: OverlayIndex) {
-    this.idx = idx ?? (await api<OverlayIndex>(`/api/cameras/${this.cam}/overlay/index`));
-    this.tl = await api<Timeline>(`/api/cameras/${this.cam}/overlay/timeline`);
+    this.idx = idx ?? (await api<OverlayIndex>(`/api/cameras/${this.cam}/overlay/index${this.q}`));
+    this.tl = await api<Timeline>(`/api/cameras/${this.cam}/overlay/timeline${this.q}`);
     this.tl.crossings.sort((a, b) => a[0] - b[0]);
     this.tl.events.sort((a, b) => a[0] - b[0]);
     this.countCache = null;
@@ -76,7 +82,7 @@ export class OverlayStore {
     if (this.loaded.has(k)) return Promise.resolve();
     let p = this.pending.get(k);
     if (!p) {
-      p = api<{ k: number; f: [number, Row[]][] }>(`/api/cameras/${this.cam}/overlay/chunk/${name(k)}`)
+      p = api<{ k: number; f: [number, Row[]][] }>(`/api/cameras/${this.cam}/overlay/chunk/${name(k)}${this.q}`)
         .then((c) => {
           for (const [i, rows] of c.f) this.frames.set(i, rows);
           this.loaded.set(k, performance.now());

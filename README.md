@@ -11,8 +11,9 @@ Implementation Guide*, a copy of which is in `../Traffic-Monitoring-Rnd/`.
 What's implemented, by phase:
 - **Phases 0–3:** the processing pipeline and storage.
 - **Phase 4:** the FastAPI backend and React dashboard.
-- **Phase 5:** the job runner for uploaded files only. Live RTSP and multi-camera streaming
-  were deliberately left out.
+- **Phase 5:** the job runner for uploaded files.
+- **Live streams (live plan, Phases 0–2):** pull (RTSP, RTMP, HTTP-FLV, HLS, SRT, UDP) and push
+  (RTMP/RTSP/SRT/WHIP into our own MediaMTX), recorded and analysed with frame-exact overlays.
 - **Phase 6:** the evaluation suite, metrics, Docker files and runbook (`docs/RUNBOOK.md`).
 
 ## Dashboard (quick start)
@@ -29,7 +30,7 @@ cd /opt/ai-projects/37-Drone-Video-Analysis/traffic-ai
 | **Setup** | Draw count lines (the green arrow marks the "in" side; Flip swaps it) and zones (arm, carriageway, crossing, stop-allowed). Calibrate speed with four road points or metres per pixel, then check the bird's-eye view. Choose the processing segment with the frame slider, and set thresholds, speed limit, day/night, PCU and LOS bands. |
 | **Run** | Start or stop processing. The player shows the original video with boxes, speeds, trails, lines, zones and the info card drawn on top by the browser. Results appear 10 seconds at a time while the job runs. You can toggle each layer, filter by class or "over limit only", click a vehicle to see its speed curve and crossings, jump to events from markers on the seek bar, step frame by frame, and play at 0.25×–4×. Also shows progress and ETA, live line counts, an event feed, the run summary and the processing log. |
 | **Analytics** | Headline numbers (vehicles, average and 85th-percentile speed, peak flow and PCU/h, open events); volume over time stacked by class; vehicles by class; speed histogram with the p85 and speed-limit lines; a line-metrics table (flow, PCU/h, space-mean speed, headway, v/c, LOS, congestion index); speed and flow per line; zone occupancy, density and queue; turning-movement matrix; the vehicle list; CSV exports. |
-| **Events** | Overspeed, wrong-way, stopped vehicle, congestion, pedestrian on the road, camera health and day/night events, each with a snapshot. Filter them and acknowledge them. |
+| **Events** | Overspeed, wrong-way, stopped vehicle, congestion, pedestrian on the road, camera health, day/night and live-stream events. Vehicle events carry a photo of the vehicle. **Congestion** carries a full-frame photo of the road and a 10 s video clip before the event (▶ Clip), with the AI boxes drawn (`events.congestion_clip_s`, CPU only, written a few seconds after the event). Filter them and acknowledge them. |
 
 Each video is processed in its own worker process (`MAX_PARALLEL_JOBS`, default 1, run at
 once; the rest queue). A crash only fails that run. For frontend development, run
@@ -44,7 +45,7 @@ and `run.sh` puts both on the path.
 ```bash
 cd /opt/ai-projects/37-Drone-Video-Analysis/traffic-ai
 ../venv/bin/pip install --no-deps --target .pydeps -r requirements.txt   # once
-./run.sh -m pytest -q                                                    # 20 unit tests
+./run.sh -m pytest -q                                                    # unit + integration tests (~1 min)
 cd web && npm install && npm run build && cd ..                          # dashboard (served by the API)
 cp .env.example .env    # set DB_PASSWORD (a generated .env already exists on this box)
 docker compose up -d timescaledb redis                                   # 127.0.0.1:5442 / :6392
@@ -98,11 +99,17 @@ Snapshots are saved to `media/snapshots/<camera_id>/`.
    `--points x,y x,y x,y x,y`. Check the `frame_birdseye.jpg` it writes: lane markings
    should come out straight and parallel.
 4. Draw lines (two points each). The "in" side is shown by the green arrow on the overlay.
-   Zones are polygons whose `kind` is one of:
+   Zones are polygons with one or more kinds (`kinds: [arm, carriageway]`, or the older
+   single `kind: arm`); in Setup, tick the boxes under "Used for":
    - `arm`: a junction approach, used for the OD matrix
    - `carriageway`: pedestrians here raise events
    - `crossing`: a pedestrian crossing
    - `stop_allowed`: signals or parking, where stopped-vehicle events are suppressed
+   - none ticked (`generic`): occupancy only (every zone measures occupancy anyway)
+
+   So one polygon can be a junction arm AND a carriageway. The one combination refused is
+   `carriageway` + `crossing`: pedestrians alert "in a carriageway and not in a crossing", so
+   such a zone would never alert. Draw the zebra crossing as its own small zone.
 5. If the clip is variable-frame-rate (the worker logs a warning), re-encode it first:
    `ffmpeg -i in.mp4 -vsync cfr -r 25 out.mp4`.
 
@@ -159,11 +166,67 @@ Earlier benchmark, demo clip, pipeline including drawing, 300 frames, 1080p at 2
 - **Untested Docker image.** `docker/app.Dockerfile` and the `app`/`monitoring` compose
   profiles validate (`docker compose config`), but the GPU app image has not been built here.
   The tested way to run the system is natively, with `./start.sh`.
-- **Live RTSP left out on purpose.** `core/source.py` has an untested `RTSPSource` for when
-  live cameras are added. The dashboard's live view is the preview of a processing job, not a
-  camera stream.
-- **No restart recovery.** Runs don't survive an API restart: on start-up they are marked
-  "Interrupted" and must be started again.
+- **Live streams (Phases 1–2).** See [Live streams](#live-streams). Not built yet: an
+  annotated download of a live recording, retention for recordings, multi-camera GPU
+  batching and lag-based frame skipping (Phases 3–5).
+- **Restart recovery.** File runs don't survive an API restart: on start-up they are marked
+  "Interrupted". Live cameras with `source.autostart: true` are started again, keeping their
+  data. A live worker that crashes, or hangs (no heartbeat for 60 s), is restarted with
+  backoff, at most 5 times in 10 minutes.
+- **Existing 90-day retention drops old-dated videos.** The `crossings`/`vehicles` retention
+  in `001_init.sql` drops rows by their timestamp, and recorded videos carry their recording
+  date: rows of a clip filmed more than 90 days ago can be dropped right after processing.
+  New retention for events and bins (`services/retention.py`) is off unless set in `.env`.
+- **Media URLs carry a token, not the key.** `<video>`, `<img>` and the WebSocket use a signed,
+  read-only token from `POST /api/media-token` (8 h). `?key=` still works while
+  `ALLOW_KEY_IN_URL=1` (default) and can be switched off once every browser has reloaded.
+
+## Live streams
+
+Videos → **Add a live stream**:
+
+- **Camera URL (pull):** paste any of `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `http(s)://…/x.flv`,
+  `http(s)://…/index.m3u8`, `srt://`, `udp://`. **Test connection** shows the protocol, codec, size and
+  frame rate, or why the stream cannot be opened. The password is stored encrypted and never shown again.
+- **Drone / encoder sends to us (push):** you get publish addresses with a private key, for example
+  `rtmp://<host>:11935/cam_<id>?user=cam&pass=<key>` for DJI Pilot / Fly "Custom RTMP", plus a server
+  and stream key for OBS, RTSP, SRT and WHIP. A wrong key is refused, only one publisher per camera,
+  and the key can be rotated.
+
+Then **Setup** (draw lines on the live frame) and **Go live**. The Run page plays the stream with the
+AI overlay, about 4–8 s behind real time, and pauses at the newest analysed frame rather than showing
+video without boxes. Counts, events and the stream state update live. Every Start…Stop is a
+**recording session** that you can replay later.
+
+```
+pull URL ─────────────────────────────┐
+push ─► our MediaMTX (:11935/:18554) ─┴─► ingest (FFmpeg, one per camera) ──► media/live/<cam>/<session>/run_NNN/*.ts
+                                            normalise: fixed fps, keyframe     ├─► AI worker (SegmentSource)
+                                            every 2 s, strips DJI SEI          └─► browser (hls.js + timemap)
+```
+
+| Part | Does |
+|---|---|
+| `core/streams.py` | URL rules, per-protocol FFmpeg options (`-reconnect` only for http, RTSP over TCP), probe, ingest command |
+| `services/ingest.py` | One supervised FFmpeg per camera, writing 2 s HLS segments. Reconnects with backoff, stall watchdog, disk guard. Each reconnect is a new *run* in the same session |
+| `core/source.py` `SegmentSource` | The worker reads the same segments. Session time = run offset + PTS. Each new run is a discontinuity (tracking/speed reset, `stream_gap` event). Resumes after a worker restart |
+| `services/mediamtx.py` | Our own MediaMTX (separate from the one on :1935/:8554). Every publish/read goes through `/internal/mediamtx-auth` |
+| `OverlayPlayer.tsx` | Plays the session playlist. UI in session time, converted with `/live/<session>/timemap` |
+
+**Frame-exactness:** a test stream that encodes the frame number in its pixels was recorded with an
+outage in the middle. Headless Chrome then compared the frame it showed with the frame the worker
+analysed: 133/133 frames matched after seeking, across both runs.
+
+Lessons taken from `Live-Drone-Analytics/optimisation/app_v3_opt.py` (and its review):
+
+- `-reconnect*` is passed only to http(s) inputs. On RTMP/RTSP inputs it makes FFmpeg exit with code 8.
+- DJI feeds are re-encoded by default, because they carry SEI type 245, broken DTS and frame rates like 1000/1.
+- `+igndts` is never used.
+- Readiness is detected from real segments, not a fixed `sleep(8)`.
+- Reconnects are automatic. The reference had none.
+
+Speed on streams: no DJI telemetry arrives over a stream, so speeds use manual calibration or the
+car-size scale (about ±25 %). Setup and the Run page say so.
 
 ## How speed is measured
 

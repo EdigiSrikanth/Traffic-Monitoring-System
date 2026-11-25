@@ -15,12 +15,33 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 Point = tuple[float, float]
 
 
+class StreamCfg(BaseModel):
+    """A live camera. `pull`: we connect to `url`. `push`: the drone / encoder publishes to our
+    media server (MediaMTX) with `push_key`. The real URL is stored only encrypted
+    (`url_enc`, services/secretbox.py); `url` holds the masked form for display."""
+    mode: Literal["pull", "push"] = "pull"
+    url: str | None = None              # masked (no password) — display only
+    url_enc: str | None = None          # Fernet-encrypted real URL
+    protocol: str | None = None         # RTSP, RTMP, HTTP-FLV, HLS, SRT, UDP (display)
+    transport: Literal["tcp", "udp"] = "tcp"     # RTSP transport
+    # auto = normalise (re-encode at a fixed fps, NVENC if available; strips DJI SEI, fixes
+    # bogus timestamps); copy = keep packets (clean H.264 sources, lowest CPU/GPU)
+    transcode: Literal["auto", "copy", "x264", "nvenc"] = "auto"
+    fps: float | None = None            # output frame rate; None = from the stream (sane) or 25
+    segment_s: float = Field(2.0, ge=1.0, le=6.0)
+    push_key_enc: str | None = None     # Fernet-encrypted publish key (push mode)
+
+
 class SourceCfg(BaseModel):
-    type: Literal["file", "rtsp"] = "file"
+    # file: a video file. stream: live via the ingest (recorded HLS segments, Phase 1).
+    # rtsp: direct live read without recording (CLI / tests; any protocol despite the name).
+    type: Literal["file", "stream", "rtsp"] = "file"
     uri: str
     fps_override: float | None = None
     start_s: float = 0.0            # process only a segment of a file
     end_s: float | None = None
+    autostart: bool = False         # live only: start again after an API restart or a crash
+    stream: StreamCfg | None = None   # type 'stream' only
 
 
 class ModelCfg(BaseModel):
@@ -60,12 +81,18 @@ class LineCfg(BaseModel):
     capacity_vph: float | None = None                          # for LOS (v/c)
 
 
+ZoneKind = Literal["generic", "arm", "carriageway", "crossing", "stop_allowed"]
+
+
 class ZoneCfg(BaseModel):
     id: str
     polygon: list[Point]
-    kind: Literal["generic", "arm", "carriageway", "crossing", "stop_allowed"] = "generic"
     # arm: junction approach (OD matrix); carriageway: pedestrians here raise events;
-    # crossing: pedestrian crossing; stop_allowed: signal/parking, no stopped-vehicle events
+    # crossing: pedestrian crossing; stop_allowed: signal/parking, no stopped-vehicle events.
+    # A zone may have several kinds (`kinds: [arm, carriageway]`); `kind` is the first of them
+    # (the colour) and alone is still accepted, as in older configs.
+    kind: ZoneKind = "generic"
+    kinds: list[ZoneKind] = Field(default_factory=list)
     length_m: float | None = None       # for density veh/km
     stop_line: str | None = None        # line id; queue length measured from it
 
@@ -75,6 +102,22 @@ class ZoneCfg(BaseModel):
         if len(v) < 3:
             raise ValueError("zone polygon needs at least 3 points")
         return v
+
+    @model_validator(mode="after")
+    def _kinds(self):
+        ks = list(dict.fromkeys(self.kinds or [self.kind]))       # given order, no duplicates
+        if len(ks) > 1:
+            ks = [k for k in ks if k != "generic"]                # every zone measures occupancy
+        if "carriageway" in ks and "crossing" in ks:
+            raise ValueError(f"zone {self.id}: cannot be both carriageway and crossing "
+                             "(pedestrians in it would never raise an alert)")
+        ks = ks or ["generic"]
+        object.__setattr__(self, "kinds", ks)
+        object.__setattr__(self, "kind", ks[0])
+        return self
+
+    def has(self, kind: str) -> bool:
+        return kind in self.kinds
 
 
 class CalibrationCfg(BaseModel):
@@ -168,6 +211,9 @@ class EventsCfg(BaseModel):
     congestion_bins: int = 3
     health_no_frame_s: float = 10.0
     health_frozen_s: float = 10.0
+    # congestion evidence: a full-frame photo and a clip of the last N seconds (0 = no clip)
+    congestion_photo: bool = True
+    congestion_clip_s: float = Field(10.0, ge=0, le=60)
     snapshot_dir: str = "media/snapshots"
 
 

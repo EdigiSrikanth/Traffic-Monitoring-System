@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
-import { ApiError, api, keyStore } from "./api";
+import { ApiError, api, keyStore, refreshMediaToken } from "./api";
 import Cameras from "./pages/Cameras";
 import Setup from "./pages/Setup";
 import Run from "./pages/Run";
@@ -12,11 +12,17 @@ export default function App() {
 
   const check = () =>
     api("/api/auth/check")
+      .then(() => refreshMediaToken())
       .then(() => setAuth("ok"))
       .catch((e) => setAuth(e instanceof ApiError && e.status === 401 ? "need" : "ok"));
   useEffect(() => {
     check();
   }, []);
+  useEffect(() => {
+    if (auth !== "ok") return;
+    const t = setInterval(refreshMediaToken, 60 * 60 * 1000);   // tokens live 8 h
+    return () => clearInterval(t);
+  }, [auth]);
 
   if (auth === "checking") return <div className="empty">Loading…</div>;
   if (auth === "need") return <Login onDone={check} />;

@@ -51,3 +51,52 @@ def test_edge_flag(tmp_path):
     ov.close()
     row = read_chunk(tmp_path / "overlay" / chunk_name(0))["f"][0][1][0]
     assert row[7] & F_EDGE and not row[7] & F_OVER
+
+
+def _crossing(base, t, tid):
+    return {"ts": base + timedelta(seconds=t), "line_id": "L", "direction": "in", "cls": "car",
+            "track_id": tid, "speed_kmh": 50.0}
+
+
+def test_timeline_append_only_merge_and_bounded_memory(tmp_path):
+    from services.overlay import read_timeline
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    ov = OverlayWriter(tmp_path, _cfg(), 25.0, 1920, 1080, base, None, "")
+    n_chunks, per_chunk = 200, 20                     # ~33 min of video, 4000 crossings
+    sizes = []
+    for k in range(n_chunks):
+        for j in range(per_chunk):
+            ov.crossing(_crossing(base, k * 10 + j * 0.4, k * per_chunk + j))
+        for idx in range(k * 250, (k + 1) * 250):
+            ov.add_frame(idx, None, np.zeros(0))
+        if k > 1:
+            # memory: only what is not flushed yet is held
+            assert len(ov.crossings) <= per_chunk
+            sizes.append((tmp_path / "overlay" / "timeline.jsonl").stat().st_size)
+    # append-only: the file grows linearly (old timeline was rewritten whole each flush)
+    steps = np.diff(sizes)
+    assert steps.max() < 3 * np.median(steps)
+    mid = read_timeline(tmp_path / "overlay")          # API view while the run is going
+    assert len(mid["crossings"]) >= (n_chunks - 1) * per_chunk
+    ov.close()
+    final = read_timeline(tmp_path / "overlay")
+    assert len(final["crossings"]) == n_chunks * per_chunk
+    assert final == json.loads((tmp_path / "overlay" / "timeline.json").read_text())
+
+
+def test_timeline_partial_last_line_is_skipped(tmp_path):
+    from services.overlay import read_timeline
+    d = tmp_path / "overlay"
+    d.mkdir()
+    (d / "timeline.jsonl").write_text('{"c":[[1.0,"L","in","car",1,50.0]],"e":[],"v":[]}\n{"c":[[2.0,"L"')
+    assert read_timeline(d)["crossings"] == [[1.0, "L", "in", "car", 1, 50.0]]
+
+
+def test_timeline_old_overlay_folder_still_readable(tmp_path):
+    from services.overlay import read_timeline
+    d = tmp_path / "overlay"
+    d.mkdir()
+    old = {"crossings": [[1.0, "L", "in", "car", 1, 50.0]], "events": [], "vehicles": []}
+    (d / "timeline.json").write_text(json.dumps(old))
+    assert read_timeline(d) == old
+    assert read_timeline(tmp_path / "missing") is None

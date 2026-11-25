@@ -1,5 +1,6 @@
 // Thin fetch wrapper + shared types. The API key (if the server has one) is kept in
-// localStorage and sent as a header, or as ?key= where a header is impossible (img/video/ws).
+// localStorage and sent as a header; where a header is impossible (img/video/ws) a
+// short-lived read-only media token goes into the URL instead (see withKey).
 
 export const keyStore = {
   get: () => localStorage.getItem("traffic-ai-key") ?? "",
@@ -37,9 +38,24 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
   return (ct.includes("json") ? r.json() : r.text()) as Promise<T>;
 }
 
+// Short-lived, read-only media token for URLs that cannot send a header (img, video, ws,
+// download links). The API key itself never goes into a URL once a token is available.
+let mediaToken: string | null = null;
+
+export async function refreshMediaToken(): Promise<void> {
+  try {
+    const r = await api<{ token: string | null }>("/api/media-token", { method: "POST" });
+    mediaToken = r.token;
+  } catch {
+    mediaToken = null;            // older server: fall back to ?key=
+  }
+}
+
 export const withKey = (path: string) => {
+  const sep = path.includes("?") ? "&" : "?";
+  if (mediaToken) return `${path}${sep}token=${encodeURIComponent(mediaToken)}`;
   const k = keyStore.get();
-  return k ? `${path}${path.includes("?") ? "&" : "?"}key=${encodeURIComponent(k)}` : path;
+  return k ? `${path}${sep}key=${encodeURIComponent(k)}` : path;
 };
 
 export function wsUrl(path: string) {
@@ -67,13 +83,20 @@ export interface LineCfg {
   capacity_vph: number | null;
 }
 
+export type ZoneKind = "generic" | "arm" | "carriageway" | "crossing" | "stop_allowed";
+
 export interface ZoneCfg {
   id: string;
   polygon: Pt[];
-  kind: "generic" | "arm" | "carriageway" | "crossing" | "stop_allowed";
+  kind: ZoneKind;          // the main kind (= kinds[0]; decides the colour)
+  kinds?: ZoneKind[];      // every job of this zone, e.g. ["arm", "carriageway"]
   length_m: number | null;
   stop_line: string | null;
 }
+
+/** A zone's kinds; older configs only have `kind`. */
+export const zoneKinds = (z: { kind: string; kinds?: string[] }): string[] =>
+  z.kinds && z.kinds.length ? z.kinds : [z.kind];
 
 export interface CalibrationCfg {
   image_points: Pt[] | null;
@@ -86,7 +109,10 @@ export interface CameraCfg {
   id: string;
   name: string;
   start_time: string | null;
-  source: { type: string; uri: string; fps_override: number | null; start_s: number; end_s: number | null };
+  source: {
+    type: string; uri: string; fps_override: number | null; start_s: number; end_s: number | null;
+    autostart?: boolean; stream?: StreamCfg | null;
+  };
   model: {
     weights: string; imgsz: number; device: number | string; quantize: number; conf_default: number;
     conf_per_class: Record<string, number>; class_map: Record<string, string>; classes: string[] | null;
@@ -120,6 +146,32 @@ export interface CameraCfg {
   };
   output: { dir: string; live_publish_hz: number };
 }
+
+export interface StreamCfg {
+  mode: "pull" | "push"; url: string | null; protocol: string | null; transport: "tcp" | "udp";
+  transcode: "auto" | "copy" | "x264" | "nvenc"; fps: number | null; segment_s: number; has_push_key?: boolean;
+}
+
+export interface PushUrls {
+  rtmp: string; rtmp_server: string; rtmp_stream_key: string; rtsp: string; srt: string; whip: string; whip_token: string;
+}
+
+export interface StreamStatus {
+  status: { state: string; since?: number; last_error?: string | null; reconnects?: number; session?: string | null; runs?: number };
+  mode: "pull" | "push"; protocol: string | null; url: string | null; push?: PushUrls;
+  ingest_job?: { state: string; restarts: number } | null;
+}
+
+export interface Session {
+  session: string; created: number; ended: boolean; runs: number; fps: number; duration_s: number; recorded_s: number;
+}
+
+export interface TimeMap {
+  session: string; fps: number; ended: boolean;
+  runs: { run: string; play_start: number; offset_s: number; duration_s: number }[];
+}
+
+export const isLive = (cfg?: { source: { type: string } } | null) => cfg?.source.type === "stream";
 
 export interface VideoMeta {
   width: number; height: number; fps: number; vfr: boolean; duration_s: number; frames: number;

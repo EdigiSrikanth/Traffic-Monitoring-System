@@ -25,7 +25,8 @@ lines:
     capacity_vph: 3600        # PCU/h, for v/c and LOS (optional)
 zones:
   - id: approach_a
-    kind: carriageway         # generic | arm | carriageway | crossing | stop_allowed
+    kinds: [carriageway]      # one or more of: arm | carriageway | crossing | stop_allowed
+                              # e.g. [arm, carriageway]; old single `kind:` still works
     polygon: [[300, 400], [1600, 410], [1700, 900], [200, 890]]
     length_m: 60
     stop_line: stopline_a     # queue length measured from this line

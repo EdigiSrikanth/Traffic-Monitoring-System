@@ -5,6 +5,11 @@ Stored value (finalize): a constant-velocity least-squares fit over the WHOLE tr
 median of short-window speeds is biased upward by position noise (|v + noise| > |v|);
 the whole-track fit is the unbiased estimate for straight travel. Curved tracks
 (roundabouts, turns) fall back to path length / time on a smoothed trajectory.
+
+Gaps: no fit may span a time hole longer than `max_gap_s` (a live reconnect, or an ID
+re-matched after longer than any real occlusion). The track is split into segments at such
+a hole and the stored speed comes from the longest segment, never from a line drawn across
+the gap (a vehicle that waited or moved during the gap would get an invented speed).
 """
 from __future__ import annotations
 
@@ -15,18 +20,46 @@ import numpy as np
 
 class SpeedEstimator:
     def __init__(self, transformer, fps: float, window_s: float = 1.0,
-                 min_track_s: float = 0.5, ema: float = 0.3, max_jump_m: float = 3.0):
+                 min_track_s: float = 0.5, ema: float = 0.3, max_jump_m: float = 3.0,
+                 max_gap_s: float | None = None):
         self.T = transformer
         self.fps = fps
         self.maxlen = max(3, int(round(fps * window_s)))
         self.min_pts = max(3, int(round(fps * min_track_s)))
         self.ema, self.max_jump = ema, max_jump_m
+        self.max_gap_s = max_gap_s                 # None = never split (old behaviour)
         self.hist: dict[int, deque] = defaultdict(lambda: deque(maxlen=self.maxlen))
         self.smooth: dict[int, float] = {}
         self.samples: dict[int, list[float]] = defaultdict(list)
-        self.track: dict[int, list[tuple[float, float, float]]] = defaultdict(list)   # whole track
+        self.track: dict[int, list[tuple[float, float, float]]] = defaultdict(list)   # current segment
+        self.done_segs: dict[int, list[list[tuple[float, float, float]]]] = defaultdict(list)
+        self.last_seen: dict[int, float] = {}      # last ts a track had a valid position
         self.world: dict[int, np.ndarray] = {}     # latest world position per track
+        self.gap_splits = 0
         self._ver = getattr(transformer, "version", 0)
+
+    def reset(self):
+        """Forget every track (stream discontinuity: positions before it are not comparable)."""
+        for d in (self.hist, self.smooth, self.samples, self.track, self.done_segs,
+                  self.last_seen, self.world):
+            d.clear()
+
+    def forget(self, tid: int):
+        for d in (self.hist, self.smooth, self.samples, self.track, self.done_segs,
+                  self.last_seen, self.world):
+            d.pop(tid, None)
+
+    def _split(self, tid: int):
+        """Close the current segment of a track at a time gap."""
+        tr = self.track.get(tid)
+        if tr:
+            self.done_segs[tid].append(tr)
+            self.track[tid] = []
+        h = self.hist.get(tid)
+        if h:
+            h.clear()
+        self.smooth.pop(tid, None)
+        self.gap_splits += 1
 
     def update(self, det, ts: float, anchors_px: np.ndarray, skip: np.ndarray | None = None) -> np.ndarray:
         """`skip`: detections whose position is unreliable this frame (box cut by the frame
@@ -38,6 +71,8 @@ class SpeedEstimator:
             self.hist.clear()
             self.smooth.clear()
             self.track.clear()
+            self.done_segs.clear()
+            self.last_seen.clear()
         if len(det) == 0:
             return speeds
         world = self.T.to_world(anchors_px)
@@ -49,6 +84,9 @@ class SpeedEstimator:
             self.world[tid] = world[i]
             if not valid[i]:
                 continue                                    # outside the calibrated area / truncated
+            last = self.last_seen.get(tid)
+            if last is not None and self.max_gap_s is not None and ts - last > self.max_gap_s:
+                self._split(tid)                            # never fit across a time hole
             h = self.hist[tid]
             if h:
                 jump = float(np.hypot(*(world[i] - h[-1][1:])))
@@ -58,6 +96,7 @@ class SpeedEstimator:
                 if jump > self.max_jump * max(1.0, dt * 30):  # occlusion / ID-switch spike
                     h.clear()
                     self.track[tid].clear()
+            self.last_seen[tid] = ts
             h.append((ts, float(world[i][0]), float(world[i][1])))
             self.track[tid].append((ts, float(world[i][0]), float(world[i][1])))
             if len(h) < self.min_pts:
@@ -112,9 +151,13 @@ class SpeedEstimator:
         """(speed for the record, p95 of live speed) of a finished track; frees its state."""
         s = self.samples.pop(tid, [])
         tr = self.track.pop(tid, [])
+        segs = self.done_segs.pop(tid, [])
+        if segs:                                    # split at a gap: use the longest segment
+            tr = max([*segs, tr], key=lambda g: (g[-1][0] - g[0][0]) if g else -1.0)
         self.hist.pop(tid, None)
         self.smooth.pop(tid, None)
         self.world.pop(tid, None)
+        self.last_seen.pop(tid, None)
         fit = self.track_speed(tr)
         if fit is not None:
             return fit, (float(np.percentile(s, 95)) if s else fit)

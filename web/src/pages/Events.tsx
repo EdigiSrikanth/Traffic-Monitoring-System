@@ -10,7 +10,7 @@ export default function Events() {
   const [type, setType] = useState("");
   const [openOnly, setOpenOnly] = useState(false);
   const [hideDayNight, setHideDayNight] = useState(true);
-  const [snap, setSnap] = useState<string | null>(null);
+  const [snap, setSnap] = useState<{ img?: string; clip?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -72,10 +72,16 @@ export default function Events() {
                     <td>{r.track_id != null ? <>#{r.track_id} {p.cls && <ClassLabel cls={p.cls} />}</> : "–"}</td>
                     <td className="sub">{details(r.type, p)}</td>
                     <td>
-                      {p.snapshot ? (
-                        <img src={withKey(`/api/files?path=${encodeURIComponent(p.snapshot)}`)} style={{ height: 44, borderRadius: 4, cursor: "zoom-in" }}
-                          onClick={() => setSnap(p.snapshot)} />
-                      ) : "–"}
+                      <div className="row" style={{ gap: 6 }}>
+                        {p.snapshot ? (
+                          <img src={withKey(`/api/files?path=${encodeURIComponent(p.snapshot)}`)} style={{ height: 44, borderRadius: 4, cursor: "zoom-in" }}
+                            onClick={() => setSnap({ img: p.snapshot })} title="Photo" />
+                        ) : !p.clip && "–"}
+                        {p.clip && (
+                          <button className="small" onClick={() => setSnap({ clip: p.clip, img: p.snapshot })}
+                            title={`Video of the last ${p.clip_s ?? 10} seconds before the event`}>▶ Clip</button>
+                        )}
+                      </div>
                     </td>
                     <td><button className="small" onClick={() => ack(r)}>{r.acknowledged ? "Reopen" : "Acknowledge"}</button></td>
                   </tr>
@@ -86,8 +92,16 @@ export default function Events() {
         )}
       </div>
       {snap && (
-        <Modal title="Evidence" onClose={() => setSnap(null)}>
-          <img src={withKey(`/api/files?path=${encodeURIComponent(snap)}`)} style={{ maxWidth: "80vw", maxHeight: "75vh", display: "block" }} />
+        <Modal title={snap.clip ? "Evidence: video before the event" : "Evidence"} onClose={() => setSnap(null)}>
+          {snap.clip ? <EvidenceClip path={snap.clip} poster={snap.img} /> : (
+            <img src={withKey(`/api/files?path=${encodeURIComponent(snap.img!)}`)} style={{ maxWidth: "80vw", maxHeight: "75vh", display: "block" }} />
+          )}
+          {snap.clip && snap.img && (
+            <div className="row mt">
+              <button className="small" onClick={() => setSnap({ img: snap.img })}>Show photo</button>
+              <a className="btn small" href={withKey(`/api/files?path=${encodeURIComponent(snap.clip)}`)} download>Download clip</a>
+            </div>
+          )}
         </Modal>
       )}
     </>
@@ -102,6 +116,22 @@ function details(type: string, p: any): string {
     case "congestion": return `line ${p.line_id}, index ${p.congestion_index}`;
     case "daynight": return `${p.state}${p.initial ? " (start)" : ""}, brightness ${p.brightness}`;
     case "health": return p.reason ?? "";
+    case "stream_down": return `no video for ${p.no_frames_s ?? "?"} s${p.reason ? ` · ${p.reason}` : ""}`;
+    case "stream_up": return `back after ${p.down_s ?? "?"} s`;
+    case "stream_gap": return `${p.gap_s ?? "?"} s gap`;
+    case "data_loss": return `${p.rows_lost ?? "?"} rows not stored`;
     default: return "";
   }
+}
+
+/** Congestion clip: written in the background a few seconds after the event. */
+function EvidenceClip({ path, poster }: { path: string; poster?: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed)
+    return <div className="empty" style={{ minWidth: 420 }}>The clip is still being prepared. Try again in a few seconds.</div>;
+  return (
+    <video controls autoPlay muted playsInline style={{ maxWidth: "80vw", maxHeight: "75vh", display: "block" }}
+      poster={poster ? withKey(`/api/files?path=${encodeURIComponent(poster)}`) : undefined}
+      src={withKey(`/api/files?path=${encodeURIComponent(path)}`)} onError={() => setFailed(true)} />
+  );
 }

@@ -18,8 +18,9 @@ import math
 import os
 import signal
 import subprocess
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -114,8 +115,12 @@ class Pipeline:
         self.zone_cfg = {z.id: z for z in cfg.zones}
         self.od = ODTracker()
         self.vt = self._make_transformer(cfg, frame_w, frame_h)
+        # a track re-matched after longer than the tracker can keep a lost track is a
+        # discontinuity (reconnect or resurrected ID): never fit a speed across it
+        max_gap = max(cfg.tracker.lost_track_seconds, cfg.daynight.night.lost_track_seconds) + 0.5
         self.speed = (SpeedEstimator(self.vt, fps, cfg.speed.window_s, cfg.speed.min_track_s,
-                                     cfg.speed.ema, cfg.speed.max_jump_m) if self.vt else None)
+                                     cfg.speed.ema, cfg.speed.max_jump_m, max_gap_s=max_gap)
+                      if self.vt else None)
         dn = cfg.daynight
         roi = self.zone_cfg[dn.roi].polygon if dn.roi else None
         self.dn = DayNightClassifier(roi, dn.night_below, dn.day_above, dn.hold_s,
@@ -128,7 +133,7 @@ class Pipeline:
                                     {z.id: z.length_m for z in cfg.zones if z.length_m},
                                     a.free_flow_kmh, a.los_vc_bounds)
         self.events = EventEngine(cfg.events, cfg.id, cfg.lines,
-                                  {z.id: z.kind for z in cfg.zones})
+                                  {z.id: set(z.kinds) for z in cfg.zones})
         if self.speed:
             self.events.set_speed_limit(cfg.speed.limit_kmh, cfg.speed.tolerance_kmh)
         # queue length: stop line endpoints (pixels) per zone, mapped to metres each frame
@@ -140,6 +145,10 @@ class Pipeline:
                     self.stop_lines_px[z.id] = np.array(l.points, float)
         self.annot = None                       # only built for --burn-in
         self.tracks: dict[int, TrackInfo] = {}
+        self.finalized: OrderedDict[int, None] = OrderedDict()   # bounded: finished IDs
+        self.n_resurrected = 0          # detections of an already-finished ID (dropped)
+        self.n_gaps = 0
+        self.next_sweep = 0.0
         self.cur_bucket: datetime | None = None
         self.timer = StageTimer()
         self.n_events = defaultdict(int)
@@ -148,6 +157,8 @@ class Pipeline:
         self.last_events: list[dict] = []
         self.last_det = None
         self.last_speeds = np.zeros(0)
+        self.last_img = None
+        self.evidence = None                    # services.evidence.EvidenceRecorder (set by run)
 
     @staticmethod
     def _make_transformer(cfg: CameraCfg, w: int, h: int):
@@ -230,7 +241,7 @@ class Pipeline:
                        track_id=e.track_id, severity=e.severity, payload=e.payload)
             self.sink.event(row)
             self.last_events.append({"type": e.type, "track_id": e.track_id, **{
-                k: v for k, v in e.payload.items() if k != "snapshot"}})
+                k: v for k, v in e.payload.items() if k not in ("snapshot", "clip")}})
             log.info("event %s track=%s %s", e.type, e.track_id,
                      {k: v for k, v in e.payload.items() if k != "snapshot"})
 
@@ -257,6 +268,9 @@ class Pipeline:
             lc.forget(tid)
         self._emit(self.events.on_track_end(tid, cls, med, info.last_ts))
         self.voter.forget(tid)
+        self.finalized[tid] = None
+        if len(self.finalized) > 50000:
+            self.finalized.popitem(last=False)
         dur = info.last_ts - info.first_ts
         if dur >= 0.3:
             self.n_vehicles += cls != "person"
@@ -265,11 +279,69 @@ class Pipeline:
                                    origin_zone=origin, dest_zone=dest, duration_s=dur))
 
     def _finalize_lost(self, ts: float, force: bool = False):
+        """A vehicle is finished when the TRACKER has dropped its ID (one clock, so an ID can
+        never come back after its row was written). Trackers that cannot report their IDs
+        fall back to the time rule. A hard cap guards against a tracker that never lets go."""
         lost_s = self.tracker.lost_s + 0.5
+        active = None if force else self.tracker.active_ids()
         for tid, info in list(self.tracks.items()):
-            if force or ts - info.last_ts > lost_s:
+            idle = ts - info.last_ts
+            if force:
+                gone = True
+            elif active is not None:
+                gone = (tid not in active and idle > 0) or idle > 4 * lost_s + 2.0
+            else:
+                gone = idle > lost_s
+            if gone:
                 self._finalize(tid, info)
                 del self.tracks[tid]
+
+    def on_discontinuity(self, last_ts: float, ts: float, epoch: int):
+        """Live stream break (reconnect, timestamp jump). Positions and IDs before it are not
+        comparable with those after it: record every open vehicle with what was measured
+        BEFORE the break, then start tracking, speed and crossing state from scratch. Line
+        totals, bins and the OD matrix are kept."""
+        self._finalize_lost(last_ts, force=True)
+        self.tracker.reset()                 # IDs stay unique (adapter offsets them)
+        if self.speed:
+            self.speed.reset()
+        for lc in self.lines:
+            lc.reset_tracks()
+        self.od.reset_tracks()
+        self.voter.votes.clear()
+        self.events.reset_tracks()
+        self.n_gaps += 1
+        log.warning("stream discontinuity #%d (epoch %d): %.2f s gap at ts=%.2f; tracks reset",
+                    self.n_gaps, epoch, ts - last_ts, ts)
+        self._emit([Event(ts, "stream_gap", None, "warning",
+                          {"gap_s": round(ts - last_ts, 2), "epoch": epoch})])
+
+    def _sweep(self):
+        """Drop per-track state of IDs that are no longer open (state a track can leave
+        behind without being finalised: never-confirmed IDs, edge cases). Bounded memory
+        for 24/7 runs."""
+        open_ids = set(self.tracks)
+        if self.speed:
+            for d in (self.speed.hist, self.speed.smooth, self.speed.samples, self.speed.track,
+                      self.speed.done_segs, self.speed.last_seen, self.speed.world):
+                for tid in [t for t in d if t not in open_ids]:
+                    d.pop(tid, None)
+        for tid in [t for t in self.voter.votes if t not in open_ids]:
+            self.voter.forget(tid)
+        for d in (self.od.first, self.od.last):
+            for tid in [t for t in d if t not in open_ids]:
+                d.pop(tid, None)
+        for lc in self.lines:
+            hist = getattr(lc.zone, "crossing_state_history", {})
+            for tid in [t for t in hist if t not in open_ids]:
+                hist.pop(tid, None)
+            lc.seen = {k for k in lc.seen if k[0] in open_ids}
+        ev = self.events
+        for d in (ev.best_crop, ev.slow_since):
+            for tid in [t for t in d if t not in open_ids]:
+                d.pop(tid, None)
+        ev.stopped_fired &= open_ids
+        ev.ped_fired &= open_ids
 
     def _flush_bins(self, upto_ts: float, force: bool = False):
         b = self.bucket_of(upto_ts)
@@ -281,8 +353,38 @@ class Pipeline:
         flow, lines, zones = self.agg.flush(self.cur_bucket, [l.id for l in self.cfg.lines],
                                             [z.id for z in self.cfg.zones])
         self.sink.bins(flow, lines, zones)
-        self._emit(self.events.on_bin(lines, upto_ts))
+        evs = self.events.on_bin(lines, upto_ts)
+        for e in evs:
+            if e.type == "congestion":
+                self._congestion_evidence(e)
+        self._emit(evs)
         self.cur_bucket = b
+
+    def _congestion_evidence(self, e: Event):
+        """A jam is a whole road, not one vehicle: attach a full-frame photo (boxes, lines,
+        header) and a clip of the last seconds, both cut from what was already analysed."""
+        ev, cfg = self.evidence, self.cfg.events
+        if ev is None or self.last_img is None:
+            return
+        from services.evidence import stamp
+        p = e.payload
+        avg = f"avg {p['sms_kmh']:.0f} km/h" if p.get("sms_kmh") is not None else "avg speed n/a"
+        header = [f"CONGESTION   line {p['line_id']}   index {p['congestion_index']:.2f}   {avg}",
+                  f"{self.cfg.name or self.cfg.id}   {stamp(self.abs_time(e.ts))}"]
+        lines = [(l.points[0], l.points[1]) for l in self.cfg.lines]
+        name = f"congestion_{p['line_id']}_{e.ts:.1f}"
+        base = ev.out_dir / self.cfg.id
+        try:
+            if cfg.congestion_photo:
+                p["snapshot"] = ev.photo(self.last_img, self.last_det, self.last_speeds, self.limit_kmh,
+                                         lines, header, base / f"{name}.jpg")
+            if cfg.congestion_clip_s > 0:
+                clip = ev.request_clip(e.ts - cfg.congestion_clip_s, e.ts, base / f"{name}.mp4", header, lines)
+                if clip:
+                    p["clip"] = clip
+                    p["clip_s"] = cfg.congestion_clip_s
+        except Exception as exc:              # evidence must never stop the analysis
+            log.warning("congestion evidence failed: %s", exc)
 
     # ---- one frame
     @property
@@ -304,6 +406,11 @@ class Pipeline:
         t0 = T(); det = self.det_model([inp])[0]; self.timer.add("detect", T() - t0)
         t0 = T(); det = self.tracker.update(det, ts, frame=inp); self.timer.add("track", T() - t0)
         t0 = T()
+        if len(det) and self.finalized:
+            back = np.array([int(t) in self.finalized for t in det.tracker_id], bool)
+            if back.any():               # an ID whose vehicle row is already written: never recount
+                self.n_resurrected += int(back.sum())
+                det = det[~back]
         if len(det):
             det = self.voter.update(det)
         else:
@@ -336,7 +443,7 @@ class Pipeline:
         masks = {zm.id: zm.update(det) for zm in self.zones}
         for zid, m in masks.items():
             self.agg.add_occupancy(zid, int((m & is_veh).sum()))
-        arms = {zid: m & is_veh for zid, m in masks.items() if self.zone_cfg[zid].kind == "arm"}
+        arms = {zid: m & is_veh for zid, m in masks.items() if self.zone_cfg[zid].has("arm")}
         if arms and len(det):
             self.od.update(det, arms)
         for zid, line_px in self.stop_lines_px.items():
@@ -363,10 +470,13 @@ class Pipeline:
                     j = int(np.where(cdet.tracker_id == ev.track_id)[0][0])
                     self._emit(self.events.on_crossing(ev, img, cdet.xyxy[j]))
 
-        self.last_det, self.last_speeds = det, speeds
+        self.last_det, self.last_speeds, self.last_img = det, speeds, img
         self._emit(self.events.on_frame(img, det, ts, speeds, masks))
         self._finalize_lost(ts)
         self._flush_bins(ts)
+        if ts >= self.next_sweep:
+            self.next_sweep = ts + 30.0
+            self._sweep()
         self.timer.add("analytics", T() - t0)
 
         if ts >= self.next_live:
@@ -423,6 +533,8 @@ class Pipeline:
                               "out_total": sum(lc.totals["out"].values())} for lc in self.lines},
             "od_matrix": {f"{o}->{d}": dict(v) for (o, d), v in self.od.od.items()},
             "vehicles_finalised": self.n_vehicles,
+            "stream_gaps": self.n_gaps,
+            "resurrected_ids_dropped": self.n_resurrected,
             "events": dict(self.n_events),
             "speed_source": self.vt.source if self.vt else "off",
             "speed_note": self.speed_note(),
@@ -462,6 +574,75 @@ class Progress:
             pass
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def heartbeat_path(cam_id: str) -> Path:
+    return ROOT / "out" / "logs" / f"{cam_id}.hb"
+
+
+class Heartbeat:
+    """out/logs/<cam>.hb, touched every `every_s` while the worker is healthy; the job
+    supervisor kills a worker whose heartbeat goes stale (a hang never ends on its own).
+
+    Healthy = the frame loop advanced within `stall_s`, OR it is legitimately waiting: a
+    live source with no frame queued (network outage / reconnecting) is not a hang. A loop
+    that does not consume frames that ARE available (GPU or decoder hang) is."""
+
+    def __init__(self, path: Path, src=None, every_s: float = 5.0, stall_s: float = 60.0):
+        self.path, self.src, self.every, self.stall = Path(path), src, every_s, stall_s
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.last_tick = time.monotonic()
+        self.frames = 0
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True, name="heartbeat")
+
+    def start(self):
+        self._beat()
+        self._t.start()
+        return self
+
+    def tick(self, n: int):
+        self.last_tick, self.frames = time.monotonic(), n
+
+    def healthy(self) -> bool:
+        if time.monotonic() - self.last_tick < self.stall:
+            return True
+        if getattr(self.src, "waiting", False):          # recorded live: no new segment yet
+            return True
+        buf = getattr(self.src, "buf", None)
+        return buf is not None and len(buf) == 0          # live and waiting for the network
+
+    def _beat(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "t": time.time(), "frames": self.frames}))
+        os.replace(tmp, self.path)
+
+    def _run(self):
+        while not self._stop.wait(self.every):
+            if self.healthy():
+                try:
+                    self._beat()
+                except OSError:
+                    pass
+            else:
+                log.error("frame loop stalled for %.0f s with frames available: heartbeat stopped",
+                          time.monotonic() - self.last_tick)
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def _live_stats(src) -> dict:
+    """Live-source health for the progress record (empty for files)."""
+    st = getattr(src, "stats", None)
+    return {"stream": st()} if st else {}
+
+
 class MotWriter:
     """MOTChallenge txt: frame,id,x,y,w,h,conf,-1,-1,-1 (frame is 1-based)."""
 
@@ -477,32 +658,91 @@ class MotWriter:
 
 
 _STOP = False
+_SOURCE = None            # the open source, so a stop also ends a live wait for frames
 
 
 def _on_term(signum, frame):
     global _STOP
     _STOP = True          # finish the current frame, then flush and exit cleanly
+    if _SOURCE is None:   # still waiting for the stream / session: nothing to flush yet
+        raise SystemExit(143)
+    # a live source blocks while the stream is down (reconnecting): closing it ends the
+    # frame loop, otherwise a Stop would never take effect during an outage
+    if _SOURCE is not None and hasattr(_SOURCE, "stats"):
+        _SOURCE.close()
+
+
+def _live_session(cfg: CameraCfg, out: Path, session: str | None):
+    """(session dir, overlay base dir, resume_from_s) of a recorded live session.
+
+    A worker that (re)starts on a session that is still being processed continues after
+    the last complete overlay chunk instead of starting over (no double counting, no lost
+    overlay); a session processed to the end is processed again from the start."""
+    from core.source import live_dir
+    from services.ingest import read_json
+    base = live_dir(cfg.id)
+    if session is None:
+        t_end = time.monotonic() + 60
+        while (cur := read_json(base / "current.json")) is None:
+            if time.monotonic() > t_end:
+                raise IOError(f"no live session for {cfg.id}: is the ingest running?")
+            time.sleep(0.5)
+        session = cur["session"]
+    sdir = base / session
+    ov_base = out / "sessions" / session
+    idx = read_json(ov_base / "overlay" / "index.json")
+    resume = None
+    if idx and not idx.get("done") and idx.get("processed_until_s", 0) > 0:
+        resume = float(idx["processed_until_s"])
+        log.info("resuming session %s at %.2f s", session, resume)
+    return sdir, ov_base, resume
 
 
 def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
         max_frames: int | None = None, out_dir: str | None = None,
-        replace: bool = False, mot_path: str | None = None) -> dict:
+        replace: bool = False, mot_path: str | None = None, session: str | None = None) -> dict:
+    global _SOURCE
     signal.signal(signal.SIGTERM, _on_term)
-    src = open_source(cfg)
-    base = cfg.start_time or (file_creation_time(cfg.source.uri) if cfg.source.type == "file" else None) \
-        or datetime.now(timezone.utc)
-    if base.tzinfo is None:
-        base = base.astimezone()
     out = Path(out_dir or cfg.output.dir) / cfg.id
     out.mkdir(parents=True, exist_ok=True)
+    from services.ingest import single_instance
+    _lock = single_instance(out / "worker.lock", "worker")  # noqa: F841  (one worker per camera)
+    hb = Heartbeat(heartbeat_path(cfg.id)).start()
+    live_rec = cfg.source.type == "stream"
+    ov_base, resume = out, None
+    if live_rec:
+        sdir, ov_base, resume = _live_session(cfg, out, session)
+        src = open_source(cfg, resume_from_s=resume, session_dir=sdir)
+    else:
+        src = open_source(cfg)
+    _SOURCE = src
+    hb.src = src
+    if cfg.source.type == "file":
+        base = cfg.start_time or file_creation_time(cfg.source.uri) or datetime.now(timezone.utc)
+    elif live_rec:         # wall-clock time of session time 0 (first frame the ingest wrote)
+        base = datetime.fromtimestamp(src.wall_start, tz=timezone.utc)
+    else:                  # direct live read: frame 0 is now (start_time is for files only)
+        base = datetime.now(timezone.utc)
+    if base.tzinfo is None:
+        base = base.astimezone()
     if replace and sink_mode in ("db", "both"):
         from services.store import clear_camera_data
         clear_camera_data(cfg.id)
         log.info("cleared previous rows for %s", cfg.id)
     w, h = (src.width, src.height) if src.width else (1920, 1080)
-    overlay = OverlayWriter(out, cfg, src.fps, w, h, base, None, "")
+    overlay = (OverlayWriter(ov_base, cfg, src.fps, w, h, base, None, "", chunk_s=2.0,
+                             resume=resume is not None, session=src.session_id)
+               if live_rec else OverlayWriter(out, cfg, src.fps, w, h, base, None, ""))
     sink = build_sink(sink_mode, cfg, out, overlay)
     pipe = Pipeline(cfg, sink, src.fps, w, h, base)
+    # congestion evidence: frames are re-read from the source (the file, or the recorded live
+    # session) only when a clip is needed; a direct live read has nothing to re-read
+    from services.evidence import EvidenceRecorder
+    clip_src = (("file", cfg.source.uri) if cfg.source.type == "file"
+                else ("session", sdir) if live_rec else None)
+    evidence = EvidenceRecorder(clip_src, src.fps, keep_s=cfg.events.congestion_clip_s + 2.0,
+                                out_dir=Path(cfg.events.snapshot_dir))
+    pipe.evidence = evidence
     overlay.limit = pipe.limit_kmh
     overlay.meta.update(limit_kmh=pipe.limit_kmh, speed_note=pipe.speed_note(),
                         speed_short=(pipe.vt.short_note() if hasattr(pipe.vt, "short_note")
@@ -518,29 +758,68 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
              cfg.id, src.fps, w, h, total or "live", base.isoformat())
 
     n, ts, t_start, state = 0, 0.0, time.perf_counter(), "done"
+    epoch = None
+    lost_seen, next_loss_check = 0, 0.0
+    down_since: float | None = None          # monotonic time the live stream stopped delivering
+    down_fired = False
+    frames = src.iter_with_idle() if hasattr(src, "iter_with_idle") else iter(src)
     try:
-        for fr in src:
+        for fr in frames:
+            if fr is None:                   # live source idle: no frame for a second
+                if _STOP:
+                    break
+                now = time.monotonic()
+                down_since = down_since or (getattr(src, "last_frame_wall", None) or now)
+                if not down_fired and now - down_since >= cfg.events.health_no_frame_s:
+                    down_fired = True
+                    pipe._emit([Event(ts, "stream_down", None, "critical",
+                                      {"no_frames_s": round(now - down_since, 1),
+                                       "reason": getattr(src, "last_error", None)})])
+                    sink.bins([], [], [])    # flush CSV writers so the event is on disk
+                prog.update(n, ts, totals=pipe.line_totals(), sink=sink.stats(), **_live_stats(src))
+                continue
+            if down_fired:
+                pipe._emit([Event(fr.ts, "stream_up", None, "info",
+                                  {"down_s": round(time.monotonic() - down_since, 1)})])
+            down_since, down_fired = None, False
+            if epoch is not None and fr.epoch != epoch:
+                pipe.on_discontinuity(ts, fr.ts, fr.epoch)
+            epoch = fr.epoch
             ts = fr.ts
+            hb.tick(n)
             annotated = pipe.process(fr.image, fr.ts, burn_in=writer is not None)
             overlay.add_frame(fr.index, pipe.last_det, pipe.last_speeds)
+            evidence.add(fr.index, fr.ts, pipe.last_det, pipe.last_speeds, pipe.limit_kmh)
             if writer is not None:
                 writer.write(annotated)
             n += 1
             if mot:
                 mot.write(n, pipe.last_det)
-            prog.update(n, ts, totals=pipe.line_totals())
+            prog.update(n, ts, totals=pipe.line_totals(), sink=sink.stats(), **_live_stats(src))
+            if ts >= next_loss_check:         # rows that will never reach the DB: say so
+                next_loss_check = ts + 10.0
+                st = sink.stats()
+                lost = st.get("db_queue_dropped", 0) + st.get("fallback_dropped", 0)
+                if lost > lost_seen:
+                    pipe._emit([Event(ts, "data_loss", None, "critical",
+                                      {"rows_lost": lost - lost_seen, **st})])
+                    lost_seen = lost
             if n % 300 == 0:
                 el = time.perf_counter() - t_start
                 log.info("frame %d ts=%.1fs  %.1f FPS  tracks=%d", n, ts, n / el, len(pipe.tracks))
             if (max_frames and n >= max_frames) or _STOP:
                 state = "stopped" if _STOP else "done"
                 break
+        if _STOP:
+            state = "stopped"           # a live source closed by the stop signal
     except Exception:
         state = "failed"
         raise
     finally:
+        hb.tick(n)
         prog.update(n, ts, state="finalizing", force=True)
         pipe.finish(ts)
+        evidence.close()                  # finish congestion clips still being written
         if writer:
             writer.close()
         sink.close()
@@ -549,7 +828,7 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
             mot.close()
         el = time.perf_counter() - t_start
         summary = pipe.summary() | {
-            "state": state, "frames": n, "source_fps": src.fps,
+            "state": state, "frames": n, "source_fps": src.fps, "sink": sink.stats(),
             "processing_fps": round(n / el, 2) if el else None, "outputs": str(out),
             "overlay": str(out / "overlay"),
             "burn_in_video": str(out / "annotated.mp4") if writer else None,
@@ -557,6 +836,9 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
             "end_time": pipe.abs_time(ts).isoformat(),
             "finished_at": datetime.now(timezone.utc).isoformat()}
         (out / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+        if live_rec:
+            summary["session"] = src.session_id
+            (ov_base / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
         if sink_mode in ("db", "both") and n:
             try:
                 from services.store import refresh_aggregates
@@ -565,6 +847,7 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
             except Exception as exc:
                 log.warning("aggregate refresh failed: %s", exc)
         prog.update(n, ts, state=state, force=True, totals=pipe.line_totals())
+        hb.stop()
     return summary
 
 
@@ -582,6 +865,7 @@ def main():
     ap.add_argument("--weights", help="override model.weights (e.g. an .engine)")
     ap.add_argument("--out", help="override output.dir")
     ap.add_argument("--mot", help="also write MOTChallenge predictions to this file")
+    ap.add_argument("--session", help="live camera: process this recorded session (default: current)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     from services.store import load_env
@@ -599,7 +883,7 @@ def main():
         cfg.source.end_s = a.end
     if a.weights:
         cfg.model.weights = a.weights
-    s = run(cfg, a.sink, a.burn_in, a.max_frames, a.out, a.replace, a.mot)
+    s = run(cfg, a.sink, a.burn_in, a.max_frames, a.out, a.replace, a.mot, a.session)
     print(json.dumps(s, indent=2, default=str))
 
 

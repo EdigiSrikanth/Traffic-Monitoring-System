@@ -13,7 +13,15 @@ import supervision as sv
 
 
 class TrackerAdapter:
-    """Common interface: update(det, ts, frame) -> only confirmed tracks (tracker_id >= 0)."""
+    """Common interface: update(det, ts, frame) -> only confirmed tracks (tracker_id >= 0).
+
+    IDs are unique for the whole run, also across `reset()`: the underlying trackers restart
+    their ID counter on reset, and a reused ID would inherit the previous vehicle's line-
+    crossing history, class votes and speed track (false crossings, false speeds).
+    """
+
+    id_offset = 0
+    max_id = -1
 
     def update(self, det: sv.Detections, ts: float, frame: np.ndarray | None = None) -> sv.Detections:
         raise NotImplementedError
@@ -23,6 +31,20 @@ class TrackerAdapter:
 
     def reset(self):
         raise NotImplementedError
+
+    def active_ids(self) -> set[int] | None:
+        """IDs the tracker still holds (tracked or lost but recoverable), or None if unknown.
+        A track is finished only when its ID has left this set."""
+        return None
+
+    def _offset_ids(self, out: sv.Detections) -> sv.Detections:
+        if len(out):
+            out.tracker_id = out.tracker_id.astype(int) + self.id_offset
+            self.max_id = max(self.max_id, int(out.tracker_id.max()))
+        return out
+
+    def _next_epoch(self):
+        self.id_offset = self.max_id + 1
 
 
 class ByteTrackAdapter(TrackerAdapter):
@@ -48,7 +70,7 @@ class ByteTrackAdapter(TrackerAdapter):
         out = self.t.update(det, timestamp=ts)
         if len(out) == 0 or out.tracker_id is None:
             return out[np.zeros(len(out), bool)] if len(out) else out
-        return out[out.tracker_id >= 0]
+        return self._offset_ids(out[out.tracker_id >= 0])
 
     def set_lost_seconds(self, seconds: float):
         # adjust in place so live tracks and IDs survive a day/night switch
@@ -60,6 +82,14 @@ class ByteTrackAdapter(TrackerAdapter):
 
     def reset(self):
         self.t.reset()
+        self._next_epoch()
+
+    def active_ids(self) -> set[int] | None:
+        tracks = getattr(self.t, "tracks", None)
+        if tracks is None:
+            return None
+        return {int(t.tracker_id) + self.id_offset for t in tracks
+                if getattr(t, "tracker_id", -1) is not None and t.tracker_id >= 0}
 
 
 class BotSortAdapter(TrackerAdapter):
@@ -93,7 +123,7 @@ class BotSortAdapter(TrackerAdapter):
         out = det[idx]
         out.xyxy = tr[:, :4].astype(float)   # tracker-smoothed box
         out.tracker_id = tr[:, 4].astype(int)
-        return out
+        return self._offset_ids(out)
 
     def set_lost_seconds(self, seconds: float):
         self.lost_s = seconds
@@ -102,6 +132,7 @@ class BotSortAdapter(TrackerAdapter):
 
     def reset(self):
         self._make()
+        self._next_epoch()
 
 
 def make_tracker(cfg, fps: float) -> TrackerAdapter:
