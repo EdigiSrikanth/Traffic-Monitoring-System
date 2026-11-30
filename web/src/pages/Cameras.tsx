@@ -38,8 +38,9 @@ export default function Cameras() {
         <div className="grow" />
       </div>
       <div className="grid g2">
-        <Upload onDone={(id) => nav(`/cameras/${id}/setup`)} />
-        <Library onDone={(id) => nav(`/cameras/${id}/setup`)} />
+        {/* processed automatically after upload: open the video to watch it; else Setup */}
+        <Upload onDone={(id, auto) => nav(`/cameras/${id}/${auto ? "run" : "setup"}`)} />
+        <Library onDone={(id, auto) => nav(`/cameras/${id}/${auto ? "run" : "setup"}`)} />
       </div>
       <LiveStream onDone={(id) => nav(`/cameras/${id}/setup`)} onCreated={load} />
       <ErrorBox error={error} />
@@ -108,7 +109,7 @@ export default function Cameras() {
   );
 }
 
-function Upload({ onDone }: { onDone: (id: string) => void }) {
+function Upload({ onDone }: { onDone: (id: string, auto: boolean) => void }) {
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [pct, setPct] = useState<number | null>(null);
@@ -133,7 +134,7 @@ function Upload({ onDone }: { onDone: (id: string) => void }) {
     xhr.upload.onprogress = (e) => e.lengthComputable && setPct(e.loaded / e.total);
     xhr.onload = () => {
       setPct(null);
-      if (xhr.status === 200) onDone(JSON.parse(xhr.responseText).id);
+      if (xhr.status === 200) { const r = JSON.parse(xhr.responseText); onDone(r.id, !!r.auto_process); }
       else {
         try {
           setError(JSON.parse(xhr.responseText).detail);
@@ -188,7 +189,7 @@ function Upload({ onDone }: { onDone: (id: string) => void }) {
   );
 }
 
-function Library({ onDone }: { onDone: (id: string) => void }) {
+function Library({ onDone }: { onDone: (id: string, auto: boolean) => void }) {
   const [items, setItems] = useState<{ path: string; name: string; size_bytes: number }[]>([]);
   const [sel, setSel] = useState("");
   const [busy, setBusy] = useState(false);
@@ -204,7 +205,7 @@ function Library({ onDone }: { onDone: (id: string) => void }) {
     setError(null);
     try {
       const r = await api("/api/videos/register", { method: "POST", json: { path: sel } });
-      onDone(r.id);
+      onDone(r.id, !!r.auto_process);
     } catch (e) {
       setError(errorText(e));
     } finally {

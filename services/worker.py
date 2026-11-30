@@ -33,7 +33,9 @@ from core.config import CameraCfg, load_camera
 from core.counting import ANCHOR, LineCounter, ODTracker, ZoneMonitor
 from core.daynight import DayNightClassifier, enhance_night
 from core.detector import Detector
-from core.events import Event, EventEngine
+from core.congestion import AreaCongestion
+from core.events import AutoPedestrians, Event, EventEngine
+from core.roadmap import CameraMotion, RoadMap, TrackHistory
 from core.source import open_source
 from core.speed import SpeedEstimator
 from core.tracker import ClassVoter, make_tracker
@@ -115,6 +117,15 @@ class Pipeline:
         self.zone_cfg = {z.id: z for z in cfg.zones}
         self.od = ODTracker()
         self.vt = self._make_transformer(cfg, frame_w, frame_h)
+        if getattr(self.vt, "report", {}).get("size_check_needed") and cfg.source.type == "file":
+            from core.selfcal import vehicle_size_scale
+            try:
+                size = vehicle_size_scale(cfg.source.uri, self.vt, self.det_model, cfg.source.start_s or 0.0,
+                                          cfg.source.end_s)
+                log.info("speed: vehicle-size scale check %s", size)
+            except Exception as exc:          # a failed check keeps the barometric height
+                log.warning("speed: vehicle-size scale check failed: %s", exc)
+            self.vt = self._make_transformer(cfg, frame_w, frame_h)
         # a track re-matched after longer than the tracker can keep a lost track is a
         # discontinuity (reconnect or resurrected ID): never fit a speed across it
         max_gap = max(cfg.tracker.lost_track_seconds, cfg.daynight.night.lost_track_seconds) + 0.5
@@ -136,6 +147,19 @@ class Pipeline:
                                   {z.id: set(z.kinds) for z in cfg.zones})
         if self.speed:
             self.events.set_speed_limit(cfg.speed.limit_kmh, cfg.speed.tolerance_kmh)
+        # learned without drawing: where vehicles drive, how each track moves, drone movement
+        ev = cfg.events
+        self.hist = TrackHistory()
+        self.road = RoadMap(frame_w, frame_h)
+        self.cam_motion = CameraMotion()
+        self.view_resets: list[float] = []         # video times the view moved (road density epochs)
+        self.ground_h: list[dict] = []             # image -> ground homography per epoch (hexagons)
+        self._ground_try = -1e9
+        self.area_cong = AreaCongestion(ev) if ev.enabled and ev.congestion_area else None
+        self.auto_ped = AutoPedestrians(ev, self.events)
+        self.stop_zone_ids = [z.id for z in cfg.zones if z.has("stop_allowed")]
+        self.ped_excl_zone_ids = [z.id for z in cfg.zones if z.has("stop_allowed") or z.has("crossing")]
+        self._road_tick = 0
         # queue length: stop line endpoints (pixels) per zone, mapped to metres each frame
         self.stop_lines_px = {}
         if self.vt:
@@ -189,7 +213,21 @@ class Pipeline:
         t0 = cfg.source.start_s or 0.0
         T.set_time(t0)
         report = {"camera_model": model, "f_px": round(T.f, 1), "k1": T.k1, "intrinsics": T.intrinsics_note}
-        if s.height_source == "manual":
+        seg = (tele["t"] >= t0) & (tele["t"] <= (cfg.source.end_s or tele["t"][-1]))
+        seg = seg if seg.any() else np.ones(len(tele["t"]), bool)
+        site = None
+        if s.height_source == "auto":                  # a take-off height entered for this place before
+            from services import sites
+            site = sites.lookup(float(np.median(tele["lat"][seg])), float(np.median(tele["lon"][seg])))
+        if s.height_source == "takeoff" or site:
+            th = s.takeoff_height_m if s.height_source == "takeoff" else float(site["takeoff_height_m"])
+            off = -th
+            note = (f"manual: take-off point {th:g} m above the road" if s.height_source == "takeoff"
+                    else f"manual: take-off point {th:g} m above the road (saved for this place from {site.get('name') or site.get('camera_id')})")
+        elif s.height_source == "height" and s.height_m:
+            off = float(np.median(tele["rel_alt"][seg])) - s.height_m
+            note = f"manual: {s.height_m:g} m above the road"
+        elif s.height_source == "manual":
             off, note = s.ground_offset_m, f"manual offset {s.ground_offset_m:+.1f} m"
         elif s.height_source == "reference" and s.reference is not None:
             r = s.reference
@@ -213,6 +251,21 @@ class Pipeline:
                     note = f"measured by motion parallax, {cal['n_pairs']} frame pairs"
                 else:
                     note = "barometric (parallax measured too far from this segment)"
+            if note.startswith("barometric"):
+                # height not verifiable (hovering drone): check the scale against vehicle sizes.
+                # rel_alt is height above the TAKE-OFF point; from a rooftop it can be far off.
+                from core.selfcal import vehicle_size_scale
+                size = vehicle_size_scale(cfg.source.uri, T, None)     # cached result only
+                if size is None:
+                    report["size_check_needed"] = True
+                else:
+                    report["vehicle_size_check"] = size
+                    # outside the check's own spread, and enough vehicles to trust it
+                    if not 0.88 <= size["ratio"] <= 1.12 and size["n"] >= 30:
+                        baro = float(T.alt)
+                        off = baro * (1 - size["ratio"])
+                        note = (f"corrected from vehicle sizes, {size['n']} vehicles "
+                                f"(barometric {baro:.0f} m was off)")
         T = mk(off, note)
         T.set_time(t0)
         report.update({"height_source": note, "ground_offset_m": round(off, 2),
@@ -310,6 +363,7 @@ class Pipeline:
         self.od.reset_tracks()
         self.voter.votes.clear()
         self.events.reset_tracks()
+        self._emit(self._view_reset(ts, "stream gap"))
         self.n_gaps += 1
         log.warning("stream discontinuity #%d (epoch %d): %.2f s gap at ts=%.2f; tracks reset",
                     self.n_gaps, epoch, ts - last_ts, ts)
@@ -332,16 +386,81 @@ class Pipeline:
             for tid in [t for t in d if t not in open_ids]:
                 d.pop(tid, None)
         for lc in self.lines:
-            hist = getattr(lc.zone, "crossing_state_history", {})
-            for tid in [t for t in hist if t not in open_ids]:
-                hist.pop(tid, None)
-            lc.seen = {k for k in lc.seen if k[0] in open_ids}
+            lc.keep_only(open_ids)
         ev = self.events
         for d in (ev.best_crop, ev.slow_since):
             for tid in [t for t in d if t not in open_ids]:
                 d.pop(tid, None)
         ev.stopped_fired &= open_ids
         ev.ped_fired &= open_ids
+        self.hist.keep_only(open_ids)
+
+    # ---- area congestion and automatic pedestrian alerts (no drawn zones needed)
+    def _union(self, masks: dict, ids: list[str], n: int) -> np.ndarray:
+        m = np.zeros(n, bool)
+        for zid in ids:
+            m |= masks.get(zid, False)
+        return m
+
+    def _scene(self, img, det, ts, speeds, anchors, masks, is_veh) -> list[Event]:
+        out: list[Event] = []
+        if not self.ground_h and ts - self._ground_try > 5.0:      # until a ground scale is known
+            self._ground_try = ts
+            self._record_ground(ts)
+        if self.cam_motion.update(img, det.xyxy if len(det) else None):
+            self.view_resets.append(round(float(ts), 3))
+            self._record_ground(ts)
+            out += self._view_reset(ts, "camera moved")
+        n = len(det)
+        if n == 0:
+            return out + (self.area_cong.update(ts, [], np.zeros((0, 4)), [], [], [], [])
+                          if self.area_cong else [])
+        tids = det.tracker_id
+        xyxy = det.xyxy
+        sizes = np.maximum(xyxy[:, 2] - xyxy[:, 0], xyxy[:, 3] - xyxy[:, 1])
+        self.hist.update(ts, tids, anchors, sizes)
+        rel = np.array([self.hist.rel_speed(int(t), ts) for t in tids])
+        self._road_tick += 1
+        if self._road_tick % 3 == 0:                 # learn the road from moving vehicles
+            for i in np.nonzero(is_veh & np.nan_to_num(rel > 0.3))[0]:
+                w = self.hist.window(int(tids[i]), 1.0, ts)
+                if w is not None:
+                    self.road.add(int(tids[i]), xyxy[i], w[0], w[1])
+        if self.area_cong is not None:
+            stop = self._union(masks, self.stop_zone_ids, n)
+            moved = np.array([int(t) in self.hist.moved for t in tids], bool)
+            counted = is_veh & ~stop & (moved | self.road.on_road(anchors))
+            first = np.array([self.tracks[int(t)].first_ts if int(t) in self.tracks else ts for t in tids])
+            evs = self.area_cong.update(ts, tids, xyxy, det.data["stable_class"], speeds, rel, counted, first)
+            for e in evs:
+                if e.type == "congestion":
+                    self._congestion_evidence(e)
+            out += evs
+        out += self.auto_ped.update(img, det, ts, ~is_veh, anchors, self.road, self.hist,
+                                    self._union(masks, self.ped_excl_zone_ids, n))
+        return out
+
+    def _record_ground(self, ts: float):
+        """Image -> ground homography of the current view (hexagon heatmap, core/hexgrid.py)."""
+        if self.vt is None:
+            return
+        try:
+            from core.hexgrid import fit_ground_h
+            Hm = fit_ground_h(self.vt.to_world, self.frame_w, self.frame_h)
+        except Exception as exc:
+            log.debug("ground transform not recorded: %s", exc)
+            return
+        if Hm is not None:
+            self.ground_h.append({"t": round(float(ts), 3), "H": Hm.tolist()})
+
+    def _view_reset(self, ts: float, reason: str) -> list[Event]:
+        """Image positions learned so far are no longer valid (drone moved, stream broke)."""
+        self.road.reset()
+        self.hist.reset()
+        self.auto_ped.reset()
+        self.cam_motion.reset()
+        log.info("view reset at %.1f s: %s", ts, reason)
+        return self.area_cong.reset(ts, reason) if self.area_cong else []
 
     def _flush_bins(self, upto_ts: float, force: bool = False):
         b = self.bucket_of(upto_ts)
@@ -368,18 +487,28 @@ class Pipeline:
             return
         from services.evidence import stamp
         p = e.payload
-        avg = f"avg {p['sms_kmh']:.0f} km/h" if p.get("sms_kmh") is not None else "avg speed n/a"
-        header = [f"CONGESTION   line {p['line_id']}   index {p['congestion_index']:.2f}   {avg}",
-                  f"{self.cfg.name or self.cfg.id}   {stamp(self.abs_time(e.ts))}"]
         lines = [(l.points[0], l.points[1]) for l in self.cfg.lines]
-        name = f"congestion_{p['line_id']}_{e.ts:.1f}"
+        polys, clip_ok = [], True
+        if "level" in p:                     # area congestion
+            kmh = f"   median {p['median_kmh']:.0f} km/h" if p.get("median_kmh") is not None else ""
+            header = [f"CONGESTION {p['level']}   {p['vehicles']} vehicles stuck   {p['duration_s']:.0f} s{kmh}",
+                      f"{self.cfg.name or self.cfg.id}   {stamp(self.abs_time(e.ts))}"]
+            name = f"congestion_jam{p['jam_id']}_{p['level'].lower()}_{e.ts:.1f}"
+            polys = [p["polygon"]]
+            clip_ok = p["level"] != "LOW"    # a clip for MEDIUM / HIGH; LOW gets the photo
+        else:                                # old count-line rule
+            avg = f"avg {p['sms_kmh']:.0f} km/h" if p.get("sms_kmh") is not None else "avg speed n/a"
+            header = [f"CONGESTION   line {p['line_id']}   index {p['congestion_index']:.2f}   {avg}",
+                      f"{self.cfg.name or self.cfg.id}   {stamp(self.abs_time(e.ts))}"]
+            name = f"congestion_{p['line_id']}_{e.ts:.1f}"
         base = ev.out_dir / self.cfg.id
         try:
             if cfg.congestion_photo:
                 p["snapshot"] = ev.photo(self.last_img, self.last_det, self.last_speeds, self.limit_kmh,
-                                         lines, header, base / f"{name}.jpg")
-            if cfg.congestion_clip_s > 0:
-                clip = ev.request_clip(e.ts - cfg.congestion_clip_s, e.ts, base / f"{name}.mp4", header, lines)
+                                         lines, header, base / f"{name}.jpg", polys)
+            if cfg.congestion_clip_s > 0 and clip_ok:
+                clip = ev.request_clip(e.ts - cfg.congestion_clip_s, e.ts, base / f"{name}.mp4", header, lines,
+                                       polys)
                 if clip:
                     p["clip"] = clip
                     p["clip_s"] = cfg.congestion_clip_s
@@ -472,6 +601,7 @@ class Pipeline:
 
         self.last_det, self.last_speeds, self.last_img = det, speeds, img
         self._emit(self.events.on_frame(img, det, ts, speeds, masks))
+        self._emit(self._scene(img, det, ts, speeds, anchors, masks, is_veh))
         self._finalize_lost(ts)
         self._flush_bins(ts)
         if ts >= self.next_sweep:
@@ -522,6 +652,9 @@ class Pipeline:
         }
 
     def finish(self, ts: float):
+        if self.area_cong is not None:
+            self._emit(self.area_cong.finish(ts, "still jammed at the end of the video"
+                                             if self.cfg.source.type == "file" else "still jammed when stopped"))
         self._finalize_lost(ts, force=True)
         self._flush_bins(ts, force=True)
 
@@ -575,6 +708,87 @@ class Progress:
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def heat_kw(cfg) -> dict:
+    """services/heatmap.py options from a camera config (also used by the API)."""
+    h = cfg.heat
+    return dict(slow_kmh=cfg.events.congestion_speed_kmh, limit_kmh=cfg.speed.limit_kmh,
+                speed_bands=h.speed_bands_kmh, density_bands=h.density_bands,
+                default_color_by=h.default_color_by, cols=h.cols, sample_s=h.occupancy_sample_s,
+                hex_m=h.hex_m, hex_min_vehicles=h.hex_min_vehicles, default_style=h.style, cell_m=h.cell_m)
+
+
+class SectionsBuilder:
+    """Rebuilds the "Road density" / "Paths" data (overlay/sections.json, services/roadsections.py)
+    and the Heatmap (overlay/heat*.json, services/heatmap.py) from the overlay already on disk: in a background thread every `rebuild_s` of video (more rarely
+    on long live sessions), and once at the end. Never blocks the frame loop; failures are
+    logged once and the layer is skipped."""
+
+    def __init__(self, overlay_dir: Path, cfg, slow_kmh: float = 10.0, heat: dict | None = None,
+                 ground: list | None = None):
+        self.dir, self.cfg, self.slow_kmh = Path(overlay_dir), cfg, slow_kmh
+        self.ground = ground                       # Pipeline.ground_h (written as overlay/ground.json)
+        self.heat = heat                           # services/heatmap.py options; None = no heatmap
+        self.on = bool(cfg.enabled)
+        self.thread: threading.Thread | None = None
+        self.t_first: float | None = None
+        self.next = 0.0
+        self.failed = False
+
+    def _run(self, complete: bool):
+        try:
+            from services.roadsections import build_file
+            build_file(self.dir, complete, self.cfg.bands, self.cfg.slice_m, self.cfg.min_tracks,
+                       slow_kmh=self.slow_kmh, min_share=self.cfg.min_share)
+            if self.ground:
+                tmp = self.dir / "ground.json.tmp"
+                tmp.write_text(json.dumps({"epochs": list(self.ground)}))
+                os.replace(tmp, self.dir / "ground.json")
+            if self.heat is not None:
+                from services.heatmap import build_file as build_heat
+                build_heat(self.dir, complete, **self.heat)
+        except Exception as exc:                   # the layer is optional: never fail the run
+            if not self.failed:
+                log.warning("road density layer not built: %s", exc)
+            self.failed = True
+
+    def tick(self, ts: float):
+        if not self.on or self.failed:
+            return
+        if self.t_first is None:
+            self.t_first, self.next = ts, ts + self.cfg.rebuild_s
+            return
+        if ts < self.next or (self.thread is not None and self.thread.is_alive()):
+            return
+        self.next = ts + max(self.cfg.rebuild_s, 0.1 * (ts - self.t_first))
+        self.thread = threading.Thread(target=self._run, args=(False,), name="sections", daemon=True)
+        self.thread.start()
+
+    def finish(self, complete: bool):
+        if not self.on:
+            return
+        if self.thread is not None:
+            self.thread.join(timeout=120)
+        self.failed = False
+        self._run(complete)
+        if getattr(self, "lanes", None):
+            try:
+                from services.lanes import build_file as build_lanes
+                build_lanes(self.dir, self.lanes, complete=complete, bands=tuple(self.cfg.bands))
+            except Exception as exc:
+                log.warning("lane analytics not built: %s", exc)
+        if getattr(self, "flight", None) is not None:
+            try:
+                from services.flightmap import build_file as build_flight, refine_later
+                vt, name = self.flight
+                # offline now (never wait on the network here: the heartbeat must keep going) ...
+                data = build_flight(self.dir, vt=vt, name=name, osm=False)
+                # ... then road fit + address from OpenStreetMap in a detached process
+                if complete and data and data.get("geo") and data.get("camera_id"):
+                    refine_later(self.dir, data["camera_id"])
+            except Exception as exc:
+                log.warning("flight map not built: %s", exc)
 
 
 def heartbeat_path(cam_id: str) -> Path:
@@ -747,7 +961,11 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
     overlay.meta.update(limit_kmh=pipe.limit_kmh, speed_note=pipe.speed_note(),
                         speed_short=(pipe.vt.short_note() if hasattr(pipe.vt, "short_note")
                                      else f"Speed: {pipe.speed_note()}"),
-                        speed_source=pipe.vt.source if pipe.vt else "off")
+                        speed_source=pipe.vt.source if pipe.vt else "off",
+                        view_resets=pipe.view_resets)
+    sections = SectionsBuilder(overlay.dir, cfg.paths, cfg.events.congestion_speed_kmh, heat_kw(cfg), pipe.ground_h)
+    sections.flight = (pipe.vt, cfg.name)            # the Flight map is built once, at the end
+    sections.lanes = list(cfg.lanes)                 # and the drawn lanes are measured
     writer = VideoOut(out / "annotated.mp4", src.fps, w, h) if burn_in else None
     total = getattr(src, "n_frames", None)
     if max_frames:
@@ -789,6 +1007,7 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
             hb.tick(n)
             annotated = pipe.process(fr.image, fr.ts, burn_in=writer is not None)
             overlay.add_frame(fr.index, pipe.last_det, pipe.last_speeds)
+            sections.tick(ts)
             evidence.add(fr.index, fr.ts, pipe.last_det, pipe.last_speeds, pipe.limit_kmh)
             if writer is not None:
                 writer.write(annotated)
@@ -823,6 +1042,7 @@ def run(cfg: CameraCfg, sink_mode: str = "csv", burn_in: bool = False,
         if writer:
             writer.close()
         sink.close()
+        sections.finish(complete=state == "done")
         src.close()
         if mot:
             mot.close()

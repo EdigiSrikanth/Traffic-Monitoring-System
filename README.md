@@ -27,10 +27,10 @@ cd /opt/ai-projects/37-Drone-Video-Analysis/traffic-ai
 | Page | What you do there |
 | --- | --- |
 | **Videos** | Upload a video (drag and drop) or pick one already on the server (`samples/`). Shows status and progress for each video. Variable-frame-rate uploads are converted to constant frame rate automatically. |
-| **Setup** | Draw count lines (the green arrow marks the "in" side; Flip swaps it) and zones (arm, carriageway, crossing, stop-allowed). Calibrate speed with four road points or metres per pixel, then check the bird's-eye view. Choose the processing segment with the frame slider, and set thresholds, speed limit, day/night, PCU and LOS bands. |
-| **Run** | Start or stop processing. The player shows the original video with boxes, speeds, trails, lines, zones and the info card drawn on top by the browser. Results appear 10 seconds at a time while the job runs. You can toggle each layer, filter by class or "over limit only", click a vehicle to see its speed curve and crossings, jump to events from markers on the seek bar, step frame by frame, and play at 0.25×–4×. Also shows progress and ETA, live line counts, an event feed, the run summary and the processing log. |
+| **Setup** | Draw count lines (the green arrow marks the "in" side; Flip swaps it) and zones (junction arm, stop-allowed; roads and pedestrians are found automatically). Calibrate speed with four road points or metres per pixel, then check the bird's-eye view. Choose the processing segment with the frame slider, and set thresholds, speed limit, day/night, PCU and LOS bands. |
+| **Run** | Start or stop processing. The player shows the original video with boxes, speeds, trails, lines, zones, the **road density** layer (a soft green/yellow/red wash per direction of traffic, coloured by how packed and how slow each stretch is, with a count per direction) and the info card drawn on top by the browser. Results appear 10 seconds at a time while the job runs. You can toggle each layer, filter by class or "over limit only", click a vehicle to see its speed curve and crossings, jump to events from markers on the seek bar, step frame by frame, and play at 0.25×–4×. Also shows progress and ETA, live line counts, an event feed, the run summary and the processing log. |
 | **Analytics** | Headline numbers (vehicles, average and 85th-percentile speed, peak flow and PCU/h, open events); volume over time stacked by class; vehicles by class; speed histogram with the p85 and speed-limit lines; a line-metrics table (flow, PCU/h, space-mean speed, headway, v/c, LOS, congestion index); speed and flow per line; zone occupancy, density and queue; turning-movement matrix; the vehicle list; CSV exports. |
-| **Events** | Overspeed, wrong-way, stopped vehicle, congestion, pedestrian on the road, camera health, day/night and live-stream events. Vehicle events carry a photo of the vehicle. **Congestion** carries a full-frame photo of the road and a 10 s video clip before the event (▶ Clip), with the AI boxes drawn (`events.congestion_clip_s`, CPU only, written a few seconds after the event). Filter them and acknowledge them. |
+| **Events** | Overspeed, wrong-way, stopped vehicle, congestion (LOW / MEDIUM / HIGH with vehicles stuck and duration; filter by level), pedestrian on the road, camera health, day/night and live-stream events. Vehicle events carry a photo of the vehicle. **Congestion** carries a full-frame photo of the road and a 10 s video clip before the event (▶ Clip), with the AI boxes drawn (`events.congestion_clip_s`, CPU only, written a few seconds after the event). Filter them and acknowledge them. |
 
 Each video is processed in its own worker process (`MAX_PARALLEL_JOBS`, default 1, run at
 once; the rest queue). A crash only fails that run. For frontend development, run
@@ -78,7 +78,7 @@ Outputs in `out/<camera_id>/`:
 
 | File | Contents |
 | --- | --- |
-| `overlay/` | What the dashboard draws: boxes, speeds and flags per frame in 10 s gzip chunks, plus `index.json` and `timeline.json` (crossings, events, vehicles) |
+| `overlay/` | What the dashboard draws: boxes, speeds and flags per frame in 10 s gzip chunks, plus `index.json`, `timeline.json` (crossings, events, vehicles) and `sections.json` (road density areas, `services/roadsections.py`) |
 | `annotated.mp4` | Only with `--burn-in`: overlay burned into the video for offline QA |
 | `crossings.csv` | One row per line crossing |
 | `vehicles.csv` | One row per finished track: median and p95 speed, origin and destination zone |
@@ -99,17 +99,31 @@ Snapshots are saved to `media/snapshots/<camera_id>/`.
    `--points x,y x,y x,y x,y`. Check the `frame_birdseye.jpg` it writes: lane markings
    should come out straight and parallel.
 4. Draw lines (two points each). The "in" side is shown by the green arrow on the overlay.
-   Zones are polygons with one or more kinds (`kinds: [arm, carriageway]`, or the older
-   single `kind: arm`); in Setup, tick the boxes under "Used for":
-   - `arm`: a junction approach, used for the OD matrix
-   - `carriageway`: pedestrians here raise events
-   - `crossing`: a pedestrian crossing
-   - `stop_allowed`: signals or parking, where stopped-vehicle events are suppressed
-   - none ticked (`generic`): occupancy only (every zone measures occupancy anyway)
+   A crossing counts, and raises wrong-way, only when the vehicle travels at least
+   `min_cross_lengths` (0.8) of its own length across the line, measured from its furthest
+   point before the line to its furthest point after it. A vehicle parked or waiting on a
+   line wobbles across it by a few pixels, and that never counts. Set it to 0 per line for
+   the old behaviour.
+   Zones are only needed for two jobs (Setup, "Used for"; one zone may do both):
+   - `arm`: a junction approach, used for the turning-movement (OD) matrix
+   - `stop_allowed`: signal queues, parking, bus stops: no stopped-vehicle and no congestion
+     alerts from vehicles standing there
+   - none ticked: vehicle count in the area only
 
-   So one polygon can be a junction arm AND a carriageway. The one combination refused is
-   `carriageway` + `crossing`: pedestrians alert "in a carriageway and not in a crossing", so
-   such a zone would never alert. Draw the zebra crossing as its own small zone.
+   The road and pedestrians need no zones. The worker learns where vehicles drive
+   (`core/roadmap.py`). **Pedestrian alerts** fire for people standing in the road or walking
+   along the traffic for `events.ped_auto_s` (5 s). People crossing are not alerted, and each
+   person gets one alert. **Congestion** is found by area (`core/congestion.py`): at least
+   `congestion_min_vehicles` (5) packed vehicles slower than `congestion_speed_kmh` (10 km/h)
+   that are at least `congestion_min_share` (70 %) of the vehicles there. The level comes from
+   how long the area stays jammed: LOW from `congestion_low_s` (3 s), MEDIUM from
+   `congestion_medium_s` (15 s), HIGH from `congestion_high_s` (60 s). Breaks up to
+   `congestion_grace_s` (3 s) don't end a jam. There is one event per level and one
+   `congestion_cleared` event. All of these are set in Setup → Speed & events. The old
+   count-line rule is still there behind `congestion_lines_alert` (off by default).
+   If the drone moves more than 3 % of the frame, what was learned is reset.
+
+   Older configs with `carriageway` / `crossing` zones still work as before.
 5. If the clip is variable-frame-rate (the worker logs a warning), re-encode it first:
    `ffmpeg -i in.mp4 -vsync cfr -r 25 out.mp4`.
 
@@ -242,10 +256,74 @@ Speed is on by default. Setup → Speed calibration offers four modes:
 Setup also has **Measure distance** (a ruler on the road) and **Height above the road →
 From a known distance**, which fixes the height from one length you have measured.
 
+**Hovering drones.** The barometric height is measured from the TAKE-OFF point, so a flight
+started on a rooftop can be far off (one test clip logged 43 m but was 109 m above the road,
+which made every speed 2.5× too low). When the height cannot be measured by motion parallax,
+the worker checks the scale against the sizes of the cars, motorcycles and autos in the video
+(`core/selfcal.py::vehicle_size_scale`, cached in `out/selfcal_cache`). When the barometric
+height is more than 25 % off, the height is corrected and the speed note reads "height from
+vehicle sizes". DJI's logged focal length already includes the digital zoom, so the zoom is not
+applied a second time.
+
 The processed video shows `class NN km/h` on every vehicle, with red boxes over the speed
 limit (+ tolerance). The panel names the speed source and gives the average of moving
 vehicles. Validate with a GPS-logged test drive (`eval.speed_validation`) before using speeds
 for enforcement.
+
+## Drawn lanes (path-based heatmap)
+
+In Setup → **Lanes**, press **✨ Detect lanes automatically** (every main traffic movement becomes a
+lane; remove the ones you don't need) or **✏ Draw a lane** with one stroke along its middle. Curves, U-turns, roundabouts and overlapping lanes (merges, diversions) all work. Each lane
+gets its own colour. Saving measures the lanes on the processed video within seconds
+(`services/lanes.py` → `overlay/lanes.json`), with no re-processing. It records per lane:
+- vehicles by type;
+- density (share of the lane covered);
+- time light / moderate / heavy;
+- speed;
+- time to cross;
+- movements between lanes.
+
+The player's **Lanes** layer draws them in their colours with live counts. **Lane density** fills
+them green / yellow / red. The Analytics page has a full "Lanes (drawn paths)" section, separate
+from the automatic "Density heatmap" section. Heatmaps are density only; the speed-coloured
+heatmap was removed.
+
+## Flight map
+
+Each DJI video with GPS (switch on **Video subtitles** in DJI Pilot) gets a map, under the player
+(**Map**) and on the **Flight map** page. It shows:
+- the drone's route, and the area in view synced to the video;
+- the hexagon heatmap;
+- congestion and incident pins with their photos, **Play from here** and a Google Maps link.
+
+The data is built from the saved results (`services/flightmap.py`, `overlay/flight.json`), with
+no AI re-run. Tiles come from OpenStreetMap by default (`MAP_TILE_URL` in `.env`).
+
+## Heatmap, trails and paths
+
+DataFromSky-style view (`core/heatgrid.py`, `services/heatmap.py`, `web/src/overlay/heat.ts`). A
+smooth, lane-shaped **Heatmap** of the whole clip, colour-coded vehicle **Trails** (3 s) and
+**Paths** (each direction's flow line with its count). All three share one 3-colour density scale
+(the speed colouring was removed): green below 15 % of the time occupied, yellow to 40 %, red above.
+
+The hexagon heatmap (5 m on the ground) is shown on the **Flight map**, not over the video. The video
+keeps smooth **flow arrows** per main direction. The player has three views — **Traffic**, **Flow**,
+**Density** — a **Present** switch (status bar) and one **⚙ Layers** menu for single layers. Built
+from the overlay data with the road sections (no AI re-run); the player's **Prepare flow and density
+for this video** button does older runs. Both downloads include it.
+
+## Road density layer
+
+`core/roadsections.py` learns, from the overlay data (no AI re-run), one road area per direction
+of traffic. A normal road gets two, one per side; a junction gets an inbound and an outbound area
+per arm, plus its centre. Each area is cut into stretches of about 10 m. The player and the server
+download colour every stretch live from two measurements, averaged over 2 s: **coverage** (the share
+of the stretch covered by vehicle footprints) and **speed** (the mean km/h of the vehicles in it).
+**Red** = packed (≥ 20 % covered) and slow (below `events.congestion_speed_kmh`, 10 km/h by default).
+**Yellow** = packed but moving, or ≥ 8 % covered and slow. **Green** = free. Without calibrated
+speeds, coverage alone decides (`paths.bands`). A badge per direction shows the vehicles that used it so far, or the vehicles
+on it now. The worker writes `overlay/sections.json` every 30 s and at the end. For older runs, use
+**Build road density** in the player, or `./run.sh -m services.roadsections out/<cam>/overlay`.
 
 ### Who does what: GPU for AI, browser for display
 

@@ -49,6 +49,26 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(FONT_BOLD if bold else FONT_REG), max(8, int(size)))
 
 
+# Noto Sans has no arrows; lane names use them ("↗ Lane 1"): those characters come from DejaVu
+SYMBOL_FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+SYMBOLS = set("←↑→↓↖↗↘↙⇄✣")
+
+
+def _runs(text: str, f: ImageFont.FreeTypeFont):
+    """(text, font) runs: arrow characters in the symbol font, the rest in `f`."""
+    if not any(ch in SYMBOLS for ch in text) or not SYMBOL_FONT.exists():
+        return [(text, f)]
+    sym = ImageFont.truetype(str(SYMBOL_FONT), f.size)
+    out: list = []
+    for ch in text:
+        g = sym if ch in SYMBOLS else f
+        if out and out[-1][1] is g:
+            out[-1] = (out[-1][0] + ch, g)
+        else:
+            out.append((ch, g))
+    return out
+
+
 def _hex(rgb) -> str:
     return "#%02x%02x%02x" % tuple(rgb)
 
@@ -95,13 +115,17 @@ class Annotator:
         self.f_badge = _font(15 * sp, True)
 
     # ------------------------------------------------------------------ frame
-    def draw(self, img, det, speeds, lines, zones, panel: PanelData, limit_kmh: float | None = None):
+    def draw(self, img, det, speeds, lines, zones, panel: PanelData, limit_kmh: float | None = None,
+             layers: dict | None = None, fast: np.ndarray | None = None):
+        """layers: the dashboard's toggles (boxes, labels, speed, traces, lines, zones, panel);
+        a missing key means on. fast: over-limit mask (default: speed > limit_kmh)."""
+        on = (lambda k: True) if layers is None else (lambda k: bool(layers.get(k, True)))
         frame = img.copy()
         s = self.s
-        for zm in zones:                                   # thin zone outlines
+        for zm in (zones if on("zones") else []):          # thin zone outlines
             col = tuple(reversed(ZONE_RGB.get(zm.kind, ZONE_RGB["generic"])))
             cv2.polylines(frame, [zm.polygon.astype(np.int32)], True, col, max(1, int(round(1.5 * s))), cv2.LINE_AA)
-        for lc in lines:                                   # count lines + 'in' arrow
+        for lc in (lines if on("lines") else []):          # count lines + 'in' arrow
             p1, p2 = lc.p1.astype(int), lc.p2.astype(int)
             cv2.line(frame, tuple(p1), tuple(p2), (20, 20, 20), max(3, int(round(6 * s))), cv2.LINE_AA)
             cv2.line(frame, tuple(p1), tuple(p2), (245, 245, 245), max(2, int(round(3 * s))), cv2.LINE_AA)
@@ -113,34 +137,43 @@ class Annotator:
             labels = []
             for t, c, v in zip(det.tracker_id, det.data["stable_class"], speeds):
                 c = SHORT.get(c, c)
-                labels.append(f"{c} {v:.0f} km/h" if np.isfinite(v) else f"{c} #{t}")
-            fast = (np.nan_to_num(speeds, nan=-1) > limit_kmh) if limit_kmh is not None \
-                else np.zeros(len(det), bool)
-            frame = self.trace.annotate(frame, det)
-            frame = self.box.annotate(frame, det)
-            if fast.any():
-                frame = self.box_fast.annotate(frame, det[fast])
-            frame = self._labels(frame, det, labels, fast)
-        frame = self._line_badges(frame, lines)
-        return self._panel(frame, panel)
+                labels.append(f"{c} #{t} · {v:.0f} km/h" if np.isfinite(v) and on("speed") else f"{c} #{t}")
+            if fast is None:
+                fast = (np.nan_to_num(speeds, nan=-1) > limit_kmh) if limit_kmh is not None \
+                    else np.zeros(len(det), bool)
+            if on("traces"):
+                frame = self.trace.annotate(frame, det)
+            if on("boxes"):
+                frame = self.box.annotate(frame, det)
+                if fast.any():
+                    frame = self.box_fast.annotate(frame, det[fast])
+            if on("labels"):
+                frame = self._labels(frame, det, labels, fast)
+        if on("lines"):
+            frame = self._line_badges(frame, lines)
+        return self._panel(frame, panel) if on("panel") else frame
 
     # ------------------------------------------------------------------ labels
-    def _label_patch(self, text: str, rgb, fast: bool) -> np.ndarray:
-        """Rounded pill with white bold text, as premultiplied BGR + alpha (cached)."""
-        key = (text, rgb, fast)
+    def _label_patch(self, text: str, rgb, fast: bool, fg=(255, 255, 255)) -> np.ndarray:
+        """Rounded pill with bold text (white by default), as premultiplied BGR + alpha (cached)."""
+        key = (text, rgb, fast, fg)
         hit = self._label_cache.get(key)
         if hit is not None:
             return hit
         f = self.f_label_fast if fast else self.f_label
         s = self.s
         pad_x, pad_y = int(7 * s), int(3 * s)
-        tw = int(f.getlength(text))
+        runs = _runs(text, f)
+        tw = int(sum(g.getlength(r) for r, g in runs))
         asc, desc = f.getmetrics()
         w, h = tw + 2 * pad_x, asc + desc + 2 * pad_y
         im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(im)
         d.rounded_rectangle([0, 0, w - 1, h - 1], radius=int(6 * s), fill=(*rgb, 238))
-        d.text((pad_x, pad_y), text, font=f, fill=(255, 255, 255, 255))
+        x = pad_x
+        for r, g in runs:                        # same baseline for every run
+            d.text((x, pad_y + asc), r, font=g, fill=(*fg, 255), anchor="ls")
+            x += g.getlength(r)
         a = np.asarray(im, dtype=np.float32)
         patch = np.dstack([a[..., [2, 1, 0]] * (a[..., 3:4] / 255.0), a[..., 3:4] / 255.0])
         if len(self._label_cache) > 4000:

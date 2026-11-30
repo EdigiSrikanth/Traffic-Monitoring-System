@@ -128,7 +128,9 @@ def test_congestion_event_carries_photo_and_clip(video, tmp_path):
         "id": "jam", "name": "Jam test", "source": {"type": "file", "uri": str(video)},
         "model": {"weights": "w.pt"}, "calibration": {"gsd_m_per_px": gsd},
         "daynight": {"enabled": False}, "analytics": {"bin_s": 1, "free_flow_kmh": 50},
-        "events": {"snapshot_dir": str(tmp_path), "congestion_bins": 2, "congestion_clip_s": 3},
+        # the count-line rule (off by default since area congestion) is what this test exercises
+        "events": {"snapshot_dir": str(tmp_path), "congestion_bins": 2, "congestion_clip_s": 3,
+                   "congestion_lines_alert": True},
         "lines": [{"id": "L", "points": [[320, 0], [320, H]]}]})
     sink = _Sink()
     pipe = Pipeline(cfg, sink, FPS, W, H, datetime(2026, 1, 1, tzinfo=timezone.utc),

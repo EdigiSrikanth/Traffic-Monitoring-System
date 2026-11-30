@@ -1,10 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { EChartsOption } from "echarts";
 import { api, errorText, fmtClock, fmtNum, fmtTime, withKey } from "../api";
 import { SEQ_BLUE, T, classColor, seriesColor, sortClasses } from "../colors";
 import { Chart, xAxisCat, xAxisVal, yAxisCat, yAxisVal } from "../components/Chart";
 import { ClassLabel, ErrorBox, EVENT_LABEL, Tile } from "../components/ui";
+import { DensityHeatmapAnalytics, LaneAnalytics } from "../components/RoadAnalytics";
+import type { HeatHeader } from "../overlay/heat";
+import type { LanesData } from "../overlay/lanes";
+import { STATUS } from "../colors";
+
+type Tab = "overview" | "flow" | "density" | "speed" | "lines" | "vehicles";
+const TABS: [Tab, string][] = [
+  ["overview", "Overview"], ["flow", "Flow & lanes"], ["density", "Density"], ["speed", "Speed"],
+  ["lines", "Lines & zones"], ["vehicles", "Vehicles & export"],
+];
 
 type Interval = "1m" | "5m" | "15m" | "1h";
 
@@ -23,6 +33,15 @@ export default function Analytics() {
   const [cfg, setCfg] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [minSpeed, setMinSpeed] = useState("");
+  const [params, setParams] = useSearchParams();
+  const tab = (TABS.find(([k]) => k === params.get("tab"))?.[0] ?? "overview") as Tab;
+  const setTab = (t: Tab) => setParams((p) => { p.set("tab", t); return p; }, { replace: true });
+  const [lanesD, setLanesD] = useState<LanesData | null>(null);
+  const [heat, setHeat] = useState<HeatHeader | null>(null);
+  useEffect(() => {
+    api<LanesData>(`/api/cameras/${id}/overlay/lanes`).then((x) => setLanesD(x?.lanes?.length ? x : null)).catch(() => setLanesD(null));
+    api<HeatHeader>(`/api/cameras/${id}/overlay/heat`).then(setHeat).catch(() => setHeat(null));
+  }, [id]);
 
   useEffect(() => {
     Promise.all([
@@ -82,75 +101,121 @@ export default function Analytics() {
         </div>
       ) : (
         <>
-          <div className="grid g6">
-            <Tile label="Vehicles" value={v.vehicles ?? 0} note={v.persons ? `${v.persons} pedestrians` : undefined} />
-            <Tile label="Average speed" value={fmtNum(v.avg_kmh)} unit="km/h" note={sum.last_run?.speed_note ?? "per-vehicle median"} />
-            <Tile label="85th percentile speed" value={fmtNum(v.p85_kmh)} unit="km/h" />
-            <Tile label="Peak flow" value={fmtNum(sum.peak?.peak_flow_vph, 0)} unit="veh/h" note="busiest minute, one line+direction" />
-            <Tile label="Peak PCU flow" value={fmtNum(sum.peak?.peak_pcu_vph, 0)} unit="PCU/h" />
-            <Tile label="Open events" value={openEvents} note={<Link to="/events">view events</Link>} />
+          <div className="tabs analytics-tabs" role="tablist">
+            {TABS.map(([k, label]) => (
+              <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}</button>
+            ))}
           </div>
 
-          <div className="card mt">
-            <div className="row" style={{ marginBottom: 10 }}>
-              <h2 style={{ margin: 0, flex: 1 }}>Traffic volume over time</h2>
-              <select value={line} onChange={(e) => { setLine(e.target.value); setDir(""); }}>
-                <option value="">All lines</option>
-                {lineIds.map((l) => <option key={l} value={l}>{l}</option>)}
-              </select>
-              <select value={dir} onChange={(e) => setDir(e.target.value)} disabled={!line}>
-                <option value="">Both directions</option>
-                {line && ["in", "out"].map((d) => <option key={d} value={d}>{dirLabel(line, d)}</option>)}
-              </select>
-              <select value={interval} onChange={(e) => setInterval_(e.target.value as Interval)}>
-                <option value="1m">per minute</option><option value="5m">per 5 min</option>
-                <option value="15m">per 15 min</option><option value="1h">per hour</option>
-              </select>
-            </div>
-            <VolumeChart flow={flow.filter((r) => (!line || r.line_id === line) && (!dir || r.direction === dir))} />
-          </div>
-
-          <div className="grid g2 mt">
-            <div className="card">
-              <h2>Vehicles by class</h2>
-              <ClassChart rows={(sum.by_class ?? []).filter((r: any) => r.cls !== "person")} />
-            </div>
-            <div className="card">
-              <h2>Speed distribution {hist?.n ? <span className="sub">({hist.n} vehicles)</span> : null}</h2>
-              {hist?.n ? <SpeedHist hist={hist} limit={cfg.speed.limit_kmh} /> : <div className="empty">No speeds (calibrate in Setup to measure km/h)</div>}
-            </div>
-          </div>
-
-          <div className="card mt">
-            <h2>Line metrics (whole video)</h2>
-            <LineTable rows={linesAll} dirLabel={dirLabel} />
-          </div>
-
-          <div className="grid g2 mt">
-            <div className="card">
-              <h2>Space-mean speed per line</h2>
-              <LineSeriesChart rows={lines} field="sms_kmh" unit="km/h" dirLabel={dirLabel} />
-            </div>
-            <div className="card">
-              <h2>Flow rate per line</h2>
-              <LineSeriesChart rows={lines} field="flow_vph" unit="veh/h" dirLabel={dirLabel} />
-            </div>
-          </div>
-
-          {cfg.zones.length > 0 && (
-            <div className="grid g2 mt">
-              <div className="card">
-                <h2>Zone occupancy (average vehicles inside)</h2>
-                <ZoneChart rows={zones} />
+          {tab === "overview" && (
+            <>
+              <div className="grid g4">
+                <Tile label="Vehicles" value={v.vehicles ?? 0} note={v.persons ? `+ ${v.persons} pedestrians` : undefined} />
+                <Tile label="Average speed" value={fmtNum(v.avg_kmh)} unit="km/h" note={`85 % drove under ${fmtNum(v.p85_kmh)} km/h`} />
+                {sum.peak?.peak_flow_vph != null
+                  ? <Tile label="Busiest moment" value={fmtNum(sum.peak.peak_flow_vph, 0)} unit="veh/h" note="highest flow over one line" />
+                  : <Tile label="Congestion" value={(sum.events ?? []).find((e: any) => e.type === "congestion")?.n ?? 0} unit="times" note="jams detected in the video" />}
+                <Tile label="Open events" value={openEvents} note={<Link to="/events">view events</Link>} />
               </div>
-              <div className="card">
-                <h2>Turning movements (origin → destination)</h2>
-                {sum.od?.length ? <ODMatrix rows={sum.od} /> : <div className="empty">Needs zones of kind “arm”; no vehicle moved between two arms.</div>}
+              <div className="grid g2 mt">
+                <Insights sum={sum} lanes={lanesD} heat={heat} limit={cfg.speed.limit_kmh} onTab={setTab} />
+                <div className="card">
+                  <h2>Vehicles by type</h2>
+                  <ClassChart rows={(sum.by_class ?? []).filter((r: any) => r.cls !== "person")} />
+                </div>
               </div>
-            </div>
+              <div className="card mt">
+                <div className="row" style={{ marginBottom: 10 }}>
+                  <h2 style={{ margin: 0, flex: 1 }}>Traffic volume over time</h2>
+                  <select value={line} onChange={(e) => { setLine(e.target.value); setDir(""); }}>
+                    <option value="">All lines</option>
+                    {lineIds.map((l) => <option key={l} value={l}>{l}</option>)}
+                  </select>
+                  <select value={dir} onChange={(e) => setDir(e.target.value)} disabled={!line}>
+                    <option value="">Both directions</option>
+                    {line && ["in", "out"].map((d) => <option key={d} value={d}>{dirLabel(line, d)}</option>)}
+                  </select>
+                  <select value={interval} onChange={(e) => setInterval_(e.target.value as Interval)}>
+                    <option value="1m">per minute</option><option value="5m">per 5 min</option>
+                    <option value="15m">per 15 min</option><option value="1h">per hour</option>
+                  </select>
+                </div>
+                {lineIds.length ? <VolumeChart flow={flow.filter((r) => (!line || r.line_id === line) && (!dir || r.direction === dir))} />
+                  : <div className="empty">Volumes over time are counted at count lines. <Link to={`/cameras/${id}/setup`}>Draw a count line in Setup</Link> — or see <button className="link" onClick={() => setTab("flow")}>Flow &amp; lanes</button>, which needs no lines.</div>}
+              </div>
+            </>
           )}
 
-          <div className="grid g2 mt">
+          {tab === "flow" && (
+            <>
+              <LaneAnalytics cam={id} />
+              {cfg.zones.length > 0 && (
+                <div className="card mt">
+                  <h2>Turning movements (origin → destination)</h2>
+                  {sum.od?.length ? <ODMatrix rows={sum.od} /> : <div className="empty">Needs zones of kind “arm”; no vehicle moved between two arms.</div>}
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "density" && (
+            <>
+              <DensityHeatmapAnalytics cam={id} />
+              {cfg.zones.length > 0 && (
+                <div className="card mt">
+                  <h2>Zone occupancy (average vehicles inside)</h2>
+                  <ZoneChart rows={zones} />
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "speed" && (
+            <>
+              <div className="grid g3">
+                <Tile label="Average speed" value={fmtNum(v.avg_kmh)} unit="km/h" note={sum.last_run?.speed_note ?? "per-vehicle median"} />
+                <Tile label="85th percentile speed" value={fmtNum(v.p85_kmh)} unit="km/h" note="the speed 85 % of vehicles stay under" />
+                <Tile label="Speed limit" value={cfg.speed.limit_kmh ?? "–"} unit="km/h" note={<Link to={`/cameras/${id}/setup`}>change in Setup</Link>} />
+              </div>
+              <div className="card mt">
+                <h2>Speed distribution {hist?.n ? <span className="sub">({hist.n} vehicles)</span> : null}</h2>
+                {hist?.n ? <SpeedHist hist={hist} limit={cfg.speed.limit_kmh} /> : <div className="empty">No speeds (calibrate in Setup to measure km/h)</div>}
+              </div>
+              {lineIds.length > 0 && (
+                <div className="card mt">
+                  <h2>Space-mean speed per line</h2>
+                  <LineSeriesChart rows={lines} field="sms_kmh" unit="km/h" dirLabel={dirLabel} />
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "lines" && (
+            <>
+              <div className="grid g2">
+                <Tile label="Peak flow" value={fmtNum(sum.peak?.peak_flow_vph, 0)} unit="veh/h" note="busiest minute, one line+direction" />
+                <Tile label="Peak PCU flow" value={fmtNum(sum.peak?.peak_pcu_vph, 0)} unit="PCU/h" />
+              </div>
+              <div className="card mt">
+                <h2>Line metrics (whole video)</h2>
+                <LineTable rows={linesAll} dirLabel={dirLabel} />
+              </div>
+              <div className="card mt">
+                <h2>Flow rate per line</h2>
+                <LineSeriesChart rows={lines} field="flow_vph" unit="veh/h" dirLabel={dirLabel} />
+              </div>
+              {cfg.zones.length > 0 && (
+                <div className="card mt">
+                  <h2>Turning movements (origin → destination)</h2>
+                  {sum.od?.length ? <ODMatrix rows={sum.od} /> : <div className="empty">Needs zones of kind “arm”; no vehicle moved between two arms.</div>}
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === "vehicles" && (
+            <>
+          <div className="grid g2">
             <div className="card">
               <h2>Events</h2>
               {(sum.events ?? []).length === 0 ? <div className="sub">None</div> : (
@@ -192,9 +257,65 @@ export default function Analytics() {
               </table>
             </div>
           </div>
+            </>
+          )}
         </>
       )}
     </>
+  );
+}
+
+// ------------------------------------------------------------------ insights
+/** Plain-language findings: what a non-expert should take away from this video, each linked to its tab. */
+function Insights({ sum, lanes, heat, limit, onTab }: {
+  sum: any; lanes: LanesData | null; heat: HeatHeader | null; limit: number | null; onTab: (t: Tab) => void;
+}) {
+  const items: { color: string; text: React.ReactNode; tab?: Tab }[] = [];
+  const v = sum.vehicles ?? {};
+  const cls = (sum.by_class ?? []).filter((r: any) => r.cls !== "person").sort((a: any, b: any) => b.n - a.n);
+  const tot = cls.reduce((a: number, r: any) => a + r.n, 0);
+  if (tot && cls[0])
+    items.push({ color: classColor(cls[0].cls), text: <>Most vehicles were <b>{cls[0].cls.replace("_", " ")}s</b> ({Math.round((cls[0].n / tot) * 100)} % of {tot}).</> });
+  if (lanes?.lanes.length) {
+    const busiest = [...lanes.lanes].sort((a, b) => b.summary.vehicles - a.summary.vehicles)[0];
+    const jam = [...lanes.lanes].sort((a, b) => b.summary.band_share[2] - a.summary.band_share[2])[0];
+    items.push({ color: busiest.color, tab: "flow", text: <>Busiest lane: <b>{busiest.name}</b> with {busiest.summary.vehicles} vehicles{busiest.summary.mean_kmh != null ? ` at ${Math.round(busiest.summary.mean_kmh)} km/h on average` : ""}.</> });
+    const h = jam.summary.band_share[2];
+    items.push(h > 0.05
+      ? { color: STATUS.critical, tab: "flow", text: <><b>{jam.name}</b> was packed (over {Math.round(lanes.bands[1] * 100)} % of it covered by vehicles) {Math.round(h * 100)} % of the time.</> }
+      : { color: STATUS.good, tab: "flow", text: <>No lane was packed for long.</> });
+  }
+  const hexes = heat?.epochs.flatMap((e) => (e.cells ?? e.hex)?.hexes ?? []).filter((x) => x[5] != null) ?? [];
+  if (hexes.length) {
+    const d1 = heat!.heat_scale?.density?.[1] ?? 0.4;
+    const heavy = hexes.filter((x) => x[5]! >= d1).length / hexes.length;
+    items.push(heavy > 0.02
+      ? { color: STATUS.warning, tab: "density", text: <>{Math.round(heavy * 100)} % of the road had a vehicle on it more than {Math.round(d1 * 100)} % of the time — see where on the density map.</> }
+      : { color: STATUS.good, tab: "density", text: <>No spot of the road had vehicles on it more than {Math.round(d1 * 100)} % of the time (no standing queues).</> });
+  }
+  const ev = (t: string) => (sum.events ?? []).find((e: any) => e.type === t)?.n ?? 0;
+  const over = ev("overspeed"), jams = ev("congestion");
+  if (v.avg_kmh != null)
+    items.push({ color: over ? STATUS.critical : STATUS.good, tab: "speed", text: over
+      ? <><b>{over}</b> vehicle{over > 1 ? "s" : ""} went over the {limit} km/h limit (average speed {fmtNum(v.avg_kmh)} km/h).</>
+      : <>Nobody went over the {limit} km/h limit; average speed {fmtNum(v.avg_kmh)} km/h.</> });
+  items.push(jams
+    ? { color: STATUS.warning, text: <>Congestion was detected <b>{jams}</b> time{jams > 1 ? "s" : ""} — open the Run view to watch them.</> }
+    : { color: STATUS.good, text: <>No congestion was detected.</> });
+  return (
+    <div className="card">
+      <h2>What this video shows</h2>
+      <ul className="insights">
+        {items.map((it, i) => (
+          <li key={i}>
+            <span className="dot" style={{ background: it.color }} />
+            <span style={{ flex: 1 }}>{it.text}</span>
+            {it.tab && <button className="link" onClick={() => onTab(it.tab!)}>details →</button>}
+          </li>
+        ))}
+      </ul>
+      {!lanes && <div className="sub mt">Tip: add lanes in Setup → Lanes (one click: “Detect lanes automatically”) to get per-lane counts and busyness.</div>}
+    </div>
   );
 }
 

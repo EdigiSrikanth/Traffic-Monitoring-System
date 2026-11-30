@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, errorText, fmtTime, withKey } from "../api";
-import { ClassLabel, ErrorBox, EVENT_LABEL, Modal, SeverityBadge } from "../components/ui";
+import { ClassLabel, ErrorBox, EVENT_LABEL, LevelChip, Modal, SeverityBadge } from "../components/ui";
 
 export default function Events() {
   const [rows, setRows] = useState<any[]>([]);
@@ -10,6 +10,7 @@ export default function Events() {
   const [type, setType] = useState("");
   const [openOnly, setOpenOnly] = useState(false);
   const [hideDayNight, setHideDayNight] = useState(true);
+  const [level, setLevel] = useState("");
   const [snap, setSnap] = useState<{ img?: string; clip?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,7 +37,9 @@ export default function Events() {
     }
   };
   const camName = (id: string) => cams.find((c) => c.id === id)?.name ?? id;
-  const shown = rows.filter((r) => !(hideDayNight && r.type === "daynight" && !type));
+  const shown = rows.filter((r) => !(hideDayNight && r.type === "daynight" && !type))
+    .filter((r) => !level || (r.type === "congestion" && r.payload?.level === level)
+      || (r.type === "congestion_cleared" && r.payload?.peak_level === level));
 
   return (
     <>
@@ -50,6 +53,12 @@ export default function Events() {
         <select value={type} onChange={(e) => setType(e.target.value)}>
           <option value="">All types</option>
           {Object.entries(EVENT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <select value={level} onChange={(e) => setLevel(e.target.value)} title="Congestion level">
+          <option value="">All levels</option>
+          <option value="LOW">Congestion LOW</option>
+          <option value="MEDIUM">Congestion MEDIUM</option>
+          <option value="HIGH">Congestion HIGH</option>
         </select>
         <label className="row sub"><input type="checkbox" checked={openOnly} onChange={(e) => setOpenOnly(e.target.checked)} /> Open only</label>
         <label className="row sub"><input type="checkbox" checked={hideDayNight} onChange={(e) => setHideDayNight(e.target.checked)} /> Hide day/night</label>
@@ -68,7 +77,8 @@ export default function Events() {
                   <tr key={r.id} style={{ opacity: r.acknowledged ? 0.55 : 1 }}>
                     <td className="sub">{fmtTime(r.ts)}</td>
                     <td><Link to={`/cameras/${r.camera_id}/analytics`}>{camName(r.camera_id)}</Link></td>
-                    <td><SeverityBadge severity={r.severity} label={EVENT_LABEL[r.type] ?? r.type} /></td>
+                    <td style={{ whiteSpace: "nowrap" }}><SeverityBadge severity={r.severity} label={EVENT_LABEL[r.type] ?? r.type} />
+                      <LevelChip level={r.type === "congestion" ? p.level : r.type === "congestion_cleared" ? p.peak_level : undefined} /></td>
                     <td>{r.track_id != null ? <>#{r.track_id} {p.cls && <ClassLabel cls={p.cls} />}</> : "–"}</td>
                     <td className="sub">{details(r.type, p)}</td>
                     <td>
@@ -113,7 +123,11 @@ function details(type: string, p: any): string {
     case "overspeed": return `${p.kmh} km/h (limit ${p.limit_kmh}${p.peak_kmh ? `, peak ${p.peak_kmh}` : ""})`;
     case "wrong_way": return `line ${p.line_id}, direction ${p.direction}${p.kmh ? `, ${p.kmh.toFixed?.(0) ?? p.kmh} km/h` : ""}`;
     case "stopped": return `stopped ${p.stopped_s} s`;
-    case "congestion": return `line ${p.line_id}, index ${p.congestion_index}`;
+    case "congestion": return p.level
+      ? `${p.vehicles} vehicles stuck, jammed ${fmtS(p.duration_s)} so far${p.median_kmh != null ? ` · median ${p.median_kmh} km/h` : ""} · area #${p.jam_id}`
+      : `line ${p.line_id}, index ${p.congestion_index}`;
+    case "congestion_cleared": return `${String(p.reason ?? "").startsWith("still") ? "lasted" : "cleared after"} ${fmtS(p.duration_s)} · peak ${p.peak_level}, ${p.peak_vehicles} vehicles · area #${p.jam_id}${p.reason ? ` (${p.reason})` : ""}`;
+    case "pedestrian_on_carriageway": return p.how ? `${p.how} for ${p.seconds} s (found automatically)` : "in a carriageway zone";
     case "daynight": return `${p.state}${p.initial ? " (start)" : ""}, brightness ${p.brightness}`;
     case "health": return p.reason ?? "";
     case "stream_down": return `no video for ${p.no_frames_s ?? "?"} s${p.reason ? ` · ${p.reason}` : ""}`;
@@ -123,6 +137,8 @@ function details(type: string, p: any): string {
     default: return "";
   }
 }
+
+const fmtS = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`);
 
 /** Congestion clip: written in the background a few seconds after the event. */
 function EvidenceClip({ path, poster }: { path: string; poster?: string }) {

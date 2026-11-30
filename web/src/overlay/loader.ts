@@ -1,6 +1,9 @@
 // Overlay data written by the AI worker (services/overlay.py). The browser draws it; the
 // server only serves these files. Frame index = round(mediaTime * fps), the worker's clock.
 import { api } from "../api";
+import { SectionsData, SectionsModel } from "./sections";
+import { HeatHeader, HeatModel } from "./heat";
+import { LanesData, LanesModel } from "./lanes";
 
 export type Row = [number, number, number, number, number, number, number, number]; // tid cls x1 y1 x2 y2 kmh10 flags
 export const F_OVER = 1;
@@ -12,7 +15,7 @@ export interface OverlayIndex {
   lines: { id: string; points: [number, number][]; in_label: string; out_label: string; forbidden: string | null }[];
   zones: { id: string; polygon: [number, number][]; kind: string; kinds?: string[] }[];
   classes: string[]; chunks: number[]; start_s: number; processed_until_s: number; done: boolean;
-  live?: boolean; session?: string;
+  live?: boolean; session?: string; view_resets?: number[];
 }
 
 export type Crossing = [number, string, "in" | "out", string, number, number | null]; // t line dir cls tid kmh
@@ -31,6 +34,14 @@ export class OverlayStore {
   private loaded = new Map<number, number>();    // chunk -> last use (LRU)
   private pending = new Map<number, Promise<void>>();
   private countCache: { k: number; v: Counts } | null = null;
+  /** "Road density" layer (overlay/sections.json); null until it exists. */
+  sections: SectionsModel | null = null;
+  private sectionsStamp = "";
+  /** Whole-clip Heatmap (overlay/heat.json); null until it exists. */
+  heat: HeatModel | null = null;
+  private heatStamp = "";
+  /** Hand-drawn lanes with their analytics (overlay/lanes.json); null when none are drawn. */
+  lanes: LanesModel | null = null;
   onLoad: () => void = () => {};
 
   // live cameras: one overlay per recorded session (?session=...); files: none
@@ -56,6 +67,72 @@ export class OverlayStore {
     this.tl.crossings.sort((a, b) => a[0] - b[0]);
     this.tl.events.sort((a, b) => a[0] - b[0]);
     this.countCache = null;
+    if (!this.sections?.data.complete) await this.loadSections();
+    if (!this.heat?.head.complete) await this.loadHeat();
+    if (!this.lanes?.data.complete) await this.loadLanes();
+  }
+
+  async loadLanes(): Promise<boolean> {
+    try {
+      const d = await api<LanesData>(`/api/cameras/${this.cam}/overlay/lanes${this.q}`);
+      this.lanes = d && Array.isArray(d.lanes) && d.lanes.length ? new LanesModel(d) : null;
+      return !!this.lanes;
+    } catch {
+      this.lanes = null;
+      return false;
+    }
+  }
+
+  /** (Re)load heat.json; a new model (fresh arrays) only when it changed. */
+  async loadHeat(): Promise<boolean> {
+    try {
+      const h = await api<HeatHeader>(`/api/cameras/${this.cam}/overlay/heat${this.q}`);
+      if (!h || !Array.isArray(h.epochs)) return false;
+      const stamp = `${h.updated_until_s}|${h.complete}|${h.epochs.map((e) => `${e.id}:${e.observed_s}`).join(",")}`;
+      if (stamp !== this.heatStamp || !this.heat) {
+        this.heat = new HeatModel(h, `/api/cameras/${this.cam}/overlay/heat`, this.q);
+        this.heat.onLoad = () => this.onLoad();
+        this.heatStamp = stamp;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ground points (bottom centre) of each track in `frame` over the last `n` frames, with the
+   *  live km/h (NaN = none) and whether the box was cut by the frame edge. */
+  trailPts(frame: number, n: number): Map<number, { x: number; y: number; kmh: number; edge: boolean; cls: number }[]> {
+    const out = new Map<number, { x: number; y: number; kmh: number; edge: boolean; cls: number }[]>();
+    for (const r of this.rows(frame)) out.set(r[0], []);
+    if (!out.size) return out;
+    for (let i = frame - n; i <= frame; i++) {
+      for (const r of this.frames.get(i) ?? []) {
+        const pts = out.get(r[0]);
+        if (pts) pts.push({ x: (r[2] + r[4]) / 2, y: r[5], kmh: r[6] >= 0 ? r[6] / 10 : NaN, edge: (r[7] & F_EDGE) > 0, cls: r[1] });
+      }
+    }
+    return out;
+  }
+
+  /** (Re)load sections.json; keeps the current model when nothing changed. */
+  async loadSections(): Promise<boolean> {
+    try {
+      const d = await api<SectionsData & { updated_until_s?: number }>(`/api/cameras/${this.cam}/overlay/sections${this.q}`);
+      const stamp = `${d.updated_until_s}|${d.complete}|${d.epochs.length}|${d.epochs.map((e) => e.sections.length).join(",")}`;
+      if (stamp !== this.sectionsStamp || !this.sections) {
+        this.sections = new SectionsModel(d, this.idx.classes);
+        this.sectionsStamp = stamp;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ask the server to build the layer for a run processed before it existed. */
+  async buildSections() {
+    await api(`/api/cameras/${this.cam}/overlay/sections/build${this.q}`, { method: "POST" });
   }
 
   frameOf(t: number) {

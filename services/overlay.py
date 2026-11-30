@@ -80,7 +80,8 @@ class OverlayWriter(Sink):
         self.events: list = []
         self.vehicles: list = []
         self.meta = {
-            "version": VERSION, "camera_id": cfg.id, "fps": fps, "width": width, "height": height,
+            "version": VERSION, "camera_id": cfg.id, "name": getattr(cfg, "name", None) or cfg.id,
+            "fps": fps, "width": width, "height": height,
             "chunk_frames": self.chunk_frames, "base_time": base_time.isoformat(),
             "limit_kmh": limit_kmh, "speed_note": speed_note,
             "lines": [{"id": l.id, "points": [list(map(float, p)) for p in l.points],

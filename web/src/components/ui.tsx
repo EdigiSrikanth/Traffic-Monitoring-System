@@ -92,5 +92,16 @@ export const EVENT_LABEL: Record<string, string> = {
   overspeed: "Overspeed", wrong_way: "Wrong way", stopped: "Stopped vehicle", congestion: "Congestion",
   pedestrian_on_carriageway: "Pedestrian on road", health: "Camera health", daynight: "Day / night",
   stream_down: "Stream down", stream_up: "Stream back", stream_gap: "Stream gap (tracking restarted)",
-  data_loss: "Data not stored",
+  data_loss: "Data not stored", congestion_cleared: "Congestion cleared",
 };
+
+/** Congestion levels: how long an area has stayed jammed. */
+export const LEVEL_COLOR: Record<string, string> = { LOW: "#fab219", MEDIUM: "#ec835a", HIGH: "#d03b3b" };
+
+export function LevelChip({ level }: { level?: string }) {
+  if (!level) return null;
+  const c = LEVEL_COLOR[level] ?? "#8f8e86";
+  return (
+    <span className="badge" style={{ borderColor: c, color: c, fontWeight: 700, marginLeft: 6 }}>{level}</span>
+  );
+}

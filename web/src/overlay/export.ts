@@ -8,7 +8,7 @@ import { OverlayStore } from "./loader";
 export const canExport = () => typeof window !== "undefined" && "VideoEncoder" in window && "VideoFrame" in window;
 
 export interface ExportOpts {
-  src: string; store: OverlayStore; layers: Layers; speed: number;
+  src: string; store: OverlayStore; layers: Layers; speed: number; title?: string;
   from: number; to: number;                          // video time range (s)
   onProgress: (frac: number) => void; signal: AbortSignal;
 }
@@ -69,6 +69,7 @@ export async function exportVideo(o: ExportOpts): Promise<Blob> {
   }
   if (!plan.length) throw new Error("Nothing to export in this range.");
 
+  if (o.layers.heat && store.heat) await store.heat.loadAll();     // the map from the first frame
   const cfg = await pickCodec(W, H, outFps);
   const target = new ArrayBufferTarget();
   // no frameRate: mp4-muxer wants an integer; exact timing comes from each frame's timestamp
@@ -94,7 +95,7 @@ export async function exportVideo(o: ExportOpts): Promise<Blob> {
       v.currentTime = (k + 0.3) / fps;             // inside frame k's display interval
       await seeked;
       ctx.drawImage(v, 0, 0, W, H);
-      drawOverlay({ ctx, store, frame: k, t: k / fps, u: W / 1100, layers: o.layers });
+      drawOverlay({ ctx, store, frame: k, t: k / fps, u: W / 1100, layers: o.layers, title: o.title });
       const vf = new VideoFrame(canvas, { timestamp: Math.round(ts), duration: Math.round(dur) });
       enc.encode(vf, { keyFrame: j % gop === 0 });
       vf.close();

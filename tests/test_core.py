@@ -1,5 +1,6 @@
 """Unit tests on synthetic detections (no GPU, no model)."""
 from datetime import datetime, timezone
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -56,6 +57,77 @@ def test_line_jitter_no_double_count():
     for k, y in enumerate([90, 80, 120, 130, 80, 70, 130, 140]):
         evs += lc.update(dets([box_at(100, y)], [7]), ts=1 + k / 25)
     assert sum(e.direction == "out" for e in evs) == 1
+
+
+def _run(lc, ys, tid=7, x=100, t0=0.0, fps=25):
+    evs = []
+    for k, y in enumerate(ys):
+        evs += lc.update(dets([box_at(x, y)], [tid]), ts=t0 + k / fps)
+    return evs
+
+
+def test_standing_on_the_line_never_counts():
+    """A parked bike on the line: its anchor wobbles +-5 px across it for 5 s."""
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    rng = np.random.default_rng(0)
+    ys = 100 + np.repeat(rng.choice([-5, -3, 3, 5], 40), 3)
+    assert _run(lc, ys) == []
+    assert not lc.totals["in"] and not lc.totals["out"]
+
+
+def test_parked_near_the_line_one_jump_onto_it_is_not_a_crossing():
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    ys = [90] * 100 + [101] * 30            # 0.5 length before, then 1 px over it (a box jump)
+    assert _run(lc, ys) == []
+
+
+def test_real_crossing_counts_once_at_the_crossing_time():
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    ys = [60 + 4 * k for k in range(25)]                      # 60 -> 156 px, 4 px per frame
+    evs = _run(lc, ys)
+    assert [(e.direction, e.track_id) for e in evs] == [("out", 7)]
+    old = _run(LineCounter("l1", (0, 100), (400, 100), min_cross_lengths=0), ys)
+    assert evs[0].ts == old[0].ts, "same moment as the zone alone reports it"
+
+
+def test_crossing_then_stopping_just_past_the_line_counts():
+    """Queue at a stop line: the vehicle drove up from far, crosses by 2 px and stops."""
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    evs = _run(lc, [40 + 4 * k for k in range(16)] + [102] * 50)
+    assert [e.direction for e in evs] == ["out"]
+
+
+def test_track_first_seen_at_the_line_counts_after_driving_on():
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    evs = _run(lc, [99, 99, 101, 101] + [101 + 3 * k for k in range(1, 10)])
+    assert [e.direction for e in evs] == ["out"]
+    assert evs[0].ts == pytest.approx(3 / 25), "time of the crossing, not of the confirmation"
+
+
+def test_wobble_in_then_out_counts_neither():
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2)
+    assert _run(lc, [95] * 10 + [104] * 5 + [96] * 5 + [103] * 5 + [97] * 10) == []
+
+
+def test_min_cross_lengths_zero_is_the_old_behaviour():
+    lc = LineCounter("l1", (0, 100), (400, 100), min_crossing_threshold=2, min_cross_lengths=0)
+    assert [e.direction for e in _run(lc, [90] * 10 + [101] * 5)] == ["out"]
+
+
+def test_wrong_way_only_for_a_real_crossing(tmp_path):
+    from core.config import EventsCfg, LineCfg
+    from core.events import EventEngine
+    cfg = LineCfg(id="L", points=[[0, 100], [400, 100]], forbidden_direction="out")
+    assert cfg.min_cross_lengths == 0.8
+    eng = EventEngine(EventsCfg(snapshot_dir=str(tmp_path)), "c", [cfg], {})
+    img = np.zeros((300, 500, 3), np.uint8)
+
+    def wrong_way(ys, tid):
+        lc = LineCounter.from_cfg(cfg)
+        return [e for ev in _run(lc, ys, tid) for e in eng.on_crossing(ev, img, box_at(100, 120))]
+    assert wrong_way([97] * 20 + [103] * 20 + [98] * 20 + [104] * 20, 1) == []     # parked on it
+    out = wrong_way([40 + 4 * k for k in range(30)], 2)
+    assert [(e.type, e.track_id) for e in out] == [("wrong_way", 2)]
 
 
 def test_in_normal_matches_linezone():
@@ -332,6 +404,15 @@ def test_camera_intrinsics_measured_and_rule():
     assert f4k == pytest.approx(2724.0)                       # scales with resolution
     f_rule, k1r, _ = camera_intrinsics("Some Drone", 24.0, 1.0, 1920)
     assert f_rule == pytest.approx(1331.3, abs=0.5) and k1r == 0.0   # 4:3 rule, within 2.3 % of measured
+
+
+def test_dji_focal_already_includes_digital_zoom():
+    """Matrice 4T medium tele at 1.16x digital zoom logs focal_len 81.2 (= 70 x 1.16)."""
+    from core.telemetry import camera_intrinsics
+    f, _, _ = camera_intrinsics("DJI Matrice 4T", 81.2, 1.16, 3840)
+    assert f == pytest.approx(81.2 * 3840 / (43.267 * 4 / 5), rel=1e-6)      # not x 1.16 again
+    f24, _, _ = camera_intrinsics("DJI Matrice 4T", 24.0, 1.0, 1920)
+    assert f24 == pytest.approx(1362.0)                                       # unchanged
 
 
 def test_distortion_roundtrip():

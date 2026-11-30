@@ -47,17 +47,28 @@ def rows_of(det, speeds, limit_kmh: float | None) -> list:
     cls = det.data.get("stable_class", [])
     for (x1, y1, x2, y2), tid, c, v in zip(det.xyxy, det.tracker_id, cls, speeds):
         fin = bool(np.isfinite(v))
-        label = f"{c} {v:.0f} km/h" if fin and c != "person" else str(c)
+        label = f"{c} #{tid}  {v:.0f} km/h" if fin and c != "person" else f"{c} #{tid}"
         over = bool(fin and limit_kmh is not None and v > limit_kmh)
         out.append((int(x1), int(y1), int(x2), int(y2), label, over))
     return out
 
 
-def draw(img: np.ndarray, rows: list, lines: list, header: list[str], scale: float = 1.0) -> np.ndarray:
-    """Boxes, count lines and a header bar on a copy of `img` (already at output size)."""
+def draw(img: np.ndarray, rows: list, lines: list, header: list[str], scale: float = 1.0,
+         polys: list = ()) -> np.ndarray:
+    """Boxes, count lines, highlighted areas (a jam) and a header bar on a copy of `img`
+    (already at output size). `polys`: polygons in source pixels."""
     out = img.copy()
     th = max(1, int(round(2 * scale)))
     fs = 0.5 * scale
+    if len(polys):
+        tint = out.copy()
+        for poly in polys:
+            pts = (np.asarray(poly, float) * scale).astype(np.int32).reshape(-1, 1, 2)
+            cv2.fillPoly(tint, [pts], RED)
+        out = cv2.addWeighted(tint, 0.22, out, 0.78, 0)
+        for poly in polys:
+            pts = (np.asarray(poly, float) * scale).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(out, [pts], True, RED, th + 2, cv2.LINE_AA)
     for (p1, p2) in lines:
         cv2.line(out, (int(p1[0] * scale), int(p1[1] * scale)), (int(p2[0] * scale), int(p2[1] * scale)),
                  GREEN, th + 1, cv2.LINE_AA)
@@ -87,6 +98,7 @@ class _ClipJob:
     header: list[str]
     lines: list
     rows: dict = field(default_factory=dict)       # frame index -> rows
+    polys: list = field(default_factory=list)
 
 
 class EvidenceRecorder:
@@ -112,19 +124,21 @@ class EvidenceRecorder:
             self._start_ready()
 
     # ---- photo (main thread: one JPEG)
-    def photo(self, img: np.ndarray, det, speeds, limit_kmh, lines: list, header: list[str], path: Path) -> str:
+    def photo(self, img: np.ndarray, det, speeds, limit_kmh, lines: list, header: list[str], path: Path,
+              polys: list = ()) -> str:
         path.parent.mkdir(parents=True, exist_ok=True)
         scale = min(1.0, self.max_width / img.shape[1]) if img.shape[1] > 1920 else 1.0
         frame = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
-        cv2.imwrite(str(path), draw(frame, rows_of(det, speeds, limit_kmh), lines, header, scale),
+        cv2.imwrite(str(path), draw(frame, rows_of(det, speeds, limit_kmh), lines, header, scale, polys),
                     [cv2.IMWRITE_JPEG_QUALITY, 88])
         return str(path)
 
     # ---- clip (requested in the frame loop, written in a thread)
-    def request_clip(self, t0: float, t1: float, path: Path, header: list[str], lines: list) -> str | None:
+    def request_clip(self, t0: float, t1: float, path: Path, header: list[str], lines: list,
+                     polys: list = ()) -> str | None:
         if self.source is None:
             return None
-        self.pending.append(_ClipJob(max(0.0, t0), t1, path, header, lines))
+        self.pending.append(_ClipJob(max(0.0, t0), t1, path, header, lines, polys=list(polys)))
         return str(path)
 
     def _start_ready(self):
@@ -176,7 +190,7 @@ class EvidenceRecorder:
                     img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 rows = job.rows.get(idx, [])
                 t_txt = f"t = {idx / self.fps:7.2f} s"
-                frame = draw(img, rows, job.lines, job.header + [t_txt], scale)
+                frame = draw(img, rows, job.lines, job.header + [t_txt], scale, job.polys)
                 if proc is None:
                     h, w = frame.shape[:2]
                     w, h = w - w % 2, h - h % 2

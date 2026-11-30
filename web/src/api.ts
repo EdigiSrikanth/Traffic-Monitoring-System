@@ -38,6 +38,13 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
   return (ct.includes("json") ? r.json() : r.text()) as Promise<T>;
 }
 
+/** Binary file (the browser inflates Content-Encoding: gzip by itself). */
+export async function apiBytes(path: string): Promise<ArrayBuffer> {
+  const r = await fetch(path, { headers: { "x-api-key": keyStore.get() } });
+  if (!r.ok) throw new ApiError(r.status, r.statusText);
+  return r.arrayBuffer();
+}
+
 // Short-lived, read-only media token for URLs that cannot send a header (img, video, ws,
 // download links). The API key itself never goes into a URL once a token is available.
 let mediaToken: string | null = null;
@@ -83,6 +90,8 @@ export interface LineCfg {
   capacity_vph: number | null;
 }
 
+export type CongestionLevel = "LOW" | "MEDIUM" | "HIGH";
+
 export type ZoneKind = "generic" | "arm" | "carriageway" | "crossing" | "stop_allowed";
 
 export interface ZoneCfg {
@@ -92,6 +101,17 @@ export interface ZoneCfg {
   kinds?: ZoneKind[];      // every job of this zone, e.g. ["arm", "carriageway"]
   length_m: number | null;
   stop_line: string | null;
+}
+
+/** A hand-drawn lane: left and right edge, each clicked in the direction of travel. */
+export interface LaneCfg {
+  id: string;
+  name: string;
+  color: string;           // "" = next colour of the lane palette
+  left: Pt[];
+  right: Pt[];
+  centre?: Pt[] | null;    // brush-drawn: the stroke and width, so the width can be changed later
+  width_px?: number | null;
 }
 
 /** A zone's kinds; older configs only have `kind`. */
@@ -124,11 +144,13 @@ export interface CameraCfg {
   };
   lines: LineCfg[];
   zones: ZoneCfg[];
+  lanes?: LaneCfg[];
   calibration: CalibrationCfg | null;
   speed: {
     window_s: number; min_track_s: number; ema: number; max_jump_m: number; limit_kmh: number; tolerance_kmh: number;
     auto: boolean; hfov_deg: number | null; ground_offset_m: number; max_range_m: number; min_elevation_deg: number;
-    height_source: "auto" | "manual" | "reference";
+    height_source: "auto" | "manual" | "reference" | "takeoff" | "height";
+    takeoff_height_m?: number; height_m?: number | null;
     reference: { points: [Pt, Pt]; length_m: number; t: number } | null;
   };
   daynight: {
@@ -143,6 +165,11 @@ export interface CameraCfg {
   events: {
     enabled: boolean; stopped_speed_kmh: number; stopped_seconds: number; congestion_index: number;
     congestion_bins: number; health_no_frame_s: number; health_frozen_s: number; snapshot_dir: string;
+    // area congestion (older saved cameras may not have these yet: the server fills the defaults)
+    congestion_area?: boolean; congestion_low_s?: number; congestion_medium_s?: number; congestion_high_s?: number;
+    congestion_min_level?: CongestionLevel; congestion_min_vehicles?: number; congestion_min_share?: number;
+    congestion_speed_kmh?: number; congestion_grace_s?: number; congestion_lines_alert?: boolean;
+    ped_auto?: boolean; ped_auto_s?: number;
   };
   output: { dir: string; live_publish_hz: number };
 }

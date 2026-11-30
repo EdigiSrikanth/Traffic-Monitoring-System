@@ -59,11 +59,25 @@ def camera_intrinsics(model: str | None, focal35: float, zoom: float, width: int
     35 mm-equivalent rule on a 4:3 sensor (DJI quotes focal length for the 4:3 photo
     frame; 16:9 video keeps the full sensor width). The 4:3 rule is within ~2 % of the
     measured M4T value; the 16:9-diagonal rule was 11 % off."""
+    zoom = effective_zoom(focal35, zoom)
     cam = CAMERA_DB.get(model or "")
     if cam and abs(cam["focal35"] - focal35) < 0.5:
         return cam["f_per_width"] * width * zoom, cam["k1"], cam["source"]
     sensor_width_eq = FULL_FRAME_DIAG_MM * 4 / 5          # 34.61 mm: width of a 4:3 frame
     return focal35 * zoom * width / sensor_width_eq, 0.0, "from focal length (4:3 rule, not measured)"
+
+
+# 35 mm-equivalent focal lengths of DJI lenses (wide / medium tele / tele)
+DJI_LENSES_MM = (24.0, 70.0, 168.0)
+
+
+def effective_zoom(focal35: float, zoom: float) -> float:
+    """DJI writes the focal length WITH the digital zoom already applied (Matrice 4T medium tele
+    at 1.16x: focal_len 81.2 = 70 x 1.16). Multiplying by dzoom_ratio again would narrow the view
+    a second time, so the zoom is dropped when focal / zoom is one of the lenses."""
+    if zoom > 1.01 and any(abs(focal35 / zoom - L) < 0.6 for L in DJI_LENSES_MM):
+        return 1.0
+    return zoom
 
 
 def undistort_norm(xy: np.ndarray, k1: float) -> np.ndarray:
@@ -143,6 +157,10 @@ class TelemetryTransformer:
         self.min_sin = math.sin(math.radians(min_elevation_deg))
         self.max_range = max_range_m
         self.version = 0
+        # camera correction: gimbal pitch / yaw bias (deg), height scale, GPS shift (m);
+        # `plane_m`: cast onto a plane that high above the road (a flyover deck, core/groundheat)
+        self.bias = {"pitch": 0.0, "yaw": 0.0, "scale": 1.0, "de": 0.0, "dn": 0.0}
+        self.plane_m = 0.0
         self.set_time(0.0)
 
     def set_time(self, ts: float):
@@ -154,11 +172,22 @@ class TelemetryTransformer:
         else:
             self.f, self.k1, self.intrinsics_note = camera_intrinsics(
                 self.camera_model, float(T["focal"][i]), float(T["zoom"][i]), self.w)
-        self.alt = float(T["rel_alt"][i]) - self.ground_offset
-        self.alpha = math.radians(-float(T["pitch"][i]))      # depression angle of the optical axis
-        self.yaw = math.radians(float(T["yaw"][i]))           # heading, clockwise from north
-        self.e0, self.n0 = float(T["east"][i]), float(T["north"][i])
+        b = self.bias
+        self.alt = (float(T["rel_alt"][i]) - self.ground_offset) * b["scale"] - self.plane_m
+        self.alpha = math.radians(-float(T["pitch"][i]) + b["pitch"])   # depression angle of the optical axis
+        self.yaw = math.radians(float(T["yaw"][i]) + b["yaw"])          # heading, clockwise from north
+        self.e0, self.n0 = float(T["east"][i]) + b["de"], float(T["north"][i]) + b["dn"]
         self.i = i
+        self.ts = ts
+
+    def corrected(self, bias: dict | None = None, plane_m: float = 0.0) -> "TelemetryTransformer":
+        """A copy with a camera correction and/or a raised ground plane (shares the telemetry)."""
+        import copy
+        c = copy.copy(self)
+        c.bias = {**self.bias, **(bias or {})}
+        c.plane_m = float(plane_m)
+        c.set_time(getattr(self, "ts", 0.0))
+        return c
 
     def _cast(self, pts) -> tuple[np.ndarray, np.ndarray]:
         p = np.asarray(pts, float).reshape(-1, 2)
@@ -201,6 +230,21 @@ class TelemetryTransformer:
         xy = distort_norm(np.stack([Rv / zc, yc / zc], axis=1), self.k1)
         return np.stack([self.cx + self.f * xy[:, 0], self.cy + self.f * xy[:, 1]], axis=1)
 
+    def to_image3(self, pts_enu) -> np.ndarray:
+        """3D points (east, north, up above the ground plane, m) -> pixels; NaN behind the camera."""
+        p = np.asarray(pts_enu, float).reshape(-1, 3)
+        de, dn = p[:, 0] - self.e0, p[:, 1] - self.n0
+        sy, cy_ = math.sin(self.yaw), math.cos(self.yaw)
+        fg = de * sy + dn * cy_
+        rg = de * cy_ - dn * sy
+        sa, ca = math.sin(self.alpha), math.cos(self.alpha)
+        Dv = self.alt - p[:, 2]
+        zc = fg * ca + Dv * sa
+        yc = -fg * sa + Dv * ca
+        zc = np.where(zc > 1e-6, zc, np.nan)
+        xy = distort_norm(np.stack([rg / zc, yc / zc], axis=1), self.k1)
+        return np.stack([self.cx + self.f * xy[:, 0], self.cy + self.f * xy[:, 1]], axis=1)
+
     def unit_ground_offsets(self, pts) -> tuple[np.ndarray, np.ndarray]:
         """Ground offset (east, north) of each pixel's ray PER METRE of height, and validity.
         For a static ground point: drone_pos + H * g = constant -> H follows from GPS motion."""
@@ -211,6 +255,7 @@ class TelemetryTransformer:
         """Concise source line for the video overlay."""
         src = self.height_note
         tag = ("height measured" if src.startswith("measured") else "height from reference" if src.startswith("from")
+               else "height from vehicle sizes" if src.startswith("corrected")
                else "height manual" if src.startswith("manual") else "height barometric")
         deg = round(math.degrees(self.alpha)) + 0
         return f"Speed: DJI telemetry · {self.alt:.0f} m above road ({tag}) · camera {deg}° down"

@@ -20,6 +20,7 @@ import subprocess
 import math
 import secrets
 import shutil
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -171,6 +172,9 @@ for _name in ("uvicorn.access", "uvicorn.error"):
 
 
 auth = [Depends(require_key)]
+# Accuracy lab (geolab/): self-contained, own folder and runner; only mounted here
+from geolab.api import router as geolab_router, runner as geolab_runner  # noqa: E402
+app.include_router(geolab_router, dependencies=auth); geolab_runner.start()
 
 
 @app.get("/health")
@@ -286,9 +290,34 @@ def _create_camera(path: Path, name: str, cam_id: str | None = None) -> dict:
             c = store.load_camera_cfg(cam_id)
             c.source.uri = _rel(dst)
             store.save_camera(c, meta=m)
+            _auto_process(cam_id)
 
         jobs.submit_prepare(cam_id, media.transcode_cfr_cmd(path, dst, meta["fps"]), done)
-    return {"id": cam_id, "meta": meta}
+        return {"id": cam_id, "meta": meta, "auto_process": AUTO_PROCESS}
+    return {"id": cam_id, "meta": meta, "auto_process": _auto_process(cam_id)}
+
+
+AUTO_PROCESS = os.getenv("AUTO_PROCESS", "1") != "0"
+
+
+def _auto_process(cam_id: str) -> bool:
+    """Every new video is processed straight away (AUTO_PROCESS=0: wait for Start), with the default
+    settings: counts per line need lines drawn in Setup (then Start again), but the Flight map,
+    heatmap, flow and events need nothing. Skipped, never failing the upload, when the disk is
+    nearly full or the job cannot be queued."""
+    if not AUTO_PROCESS:
+        return False
+    try:
+        pct, (_, crit) = retention.disk_pct(ROOT), retention.disk_limits()
+        if pct >= crit:
+            log.warning("not processing %s automatically: disk %.0f %% full", cam_id, pct)
+            return False
+        jobs.submit_process(cam_id, None, None, restart=False, replace=True)
+        log.info("processing %s automatically after upload", cam_id)
+        return True
+    except Exception as exc:
+        log.warning("not processing %s automatically: %s", cam_id, exc)
+        return False
 
 
 # --------------------------------------------------------------------------- meta & library
@@ -314,7 +343,15 @@ def api_meta():
     return {"model_classes": _model_names, "canonical_classes": canonical,
             "zone_kinds": ["generic", "arm", "carriageway", "crossing", "stop_allowed"],
             "tracker_types": ["bytetrack", "botsort"], "weights": weights,
-            "default_weights": DEFAULT_WEIGHTS, "analytics_defaults": AnalyticsCfg().model_dump()}
+            "default_weights": DEFAULT_WEIGHTS, "analytics_defaults": AnalyticsCfg().model_dump(),
+            # Flight map tiles (.env): OpenStreetMap by default; MapTiler / self-hosted can be set later
+            "map_tiles": {
+                "url": os.getenv("MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
+                "attribution": os.getenv("MAP_TILE_ATTRIBUTION",
+                                         '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'),
+                "max_zoom": int(os.getenv("MAP_TILE_MAX_ZOOM", "19")),
+                "satellite_url": os.getenv("MAP_SATELLITE_URL") or None,
+                "satellite_attribution": os.getenv("MAP_SATELLITE_ATTRIBUTION") or None}}
 
 
 @app.get("/api/library", dependencies=auth)
@@ -383,8 +420,70 @@ def put_camera(cam: str, body: dict):
     except ValidationError as exc:
         raise HTTPException(422, [{"loc": ".".join(map(str, e["loc"])), "msg": e["msg"]}
                                   for e in exc.errors()])
+    old_lanes = ((row.get("config") or {}).get("lanes")) or []
     store.save_camera(cfg)
+    if cfg.speed.height_source == "takeoff":
+        _remember_site(cfg)
+    new_lanes = json.loads(cfg.model_dump_json()).get("lanes") or []
+    if new_lanes != old_lanes:                     # lanes changed: measure them on the saved results
+        _rebuild_lanes(cam)
     return _public_config(json.loads(cfg.model_dump_json()))
+
+
+def _remember_site(cfg: CameraCfg) -> None:
+    """The take-off height entered for this video: remembered for its place, so the next daily
+    flight there gets it without asking (services/sites.py)."""
+    try:
+        from core.telemetry import parse_dji_srt
+        from services import sites
+        tele = parse_dji_srt(cfg.source.uri) if cfg.source.type == "file" else None
+        if tele is not None and np.any(tele["lat"]):
+            sites.remember(float(np.median(tele["lat"])), float(np.median(tele["lon"])),
+                           cfg.speed.takeoff_height_m, cfg.id, cfg.name)
+    except Exception as exc:                       # never fail the save over this
+        log.warning("could not remember the take-off height for %s: %s", cfg.id, exc)
+
+
+_LANE_BUILDS: dict[str, subprocess.Popen] = {}
+
+
+def _rebuild_lanes(cam: str):
+    """Lane analytics (services/lanes.py) from the overlay already on disk: seconds, no AI."""
+    ov = ROOT / "out" / cam / "overlay"
+    if not (ov / "index.json").exists():
+        return
+    proc = _LANE_BUILDS.get(cam)
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+    log_f = open(ROOT / "out" / "logs" / f"{cam}_lanes.log", "wb")
+    _LANE_BUILDS[cam] = subprocess.Popen([sys.executable, "-m", "services.lanes", str(ov), "--camera-id", cam],
+                                         cwd=ROOT, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+    log_f.close()
+
+
+@app.get("/api/cameras/{cam}/overlay/lanes", dependencies=auth)
+def overlay_lanes(cam: str, session: str | None = None):
+    p = _overlay_dir(cam, session) / "lanes.json"
+    if not p.exists():
+        proc = _LANE_BUILDS.get(cam)
+        raise HTTPException(404, "lanes are being measured" if proc is not None and proc.poll() is None
+                            else "no lanes drawn for this video")
+    return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/cameras/{cam}/overlay/lane-suggestions", dependencies=auth)
+def overlay_lane_suggestions(cam: str):
+    """Setup -> Lanes -> "Detect lanes automatically": the main movements found by clustering the
+    vehicles' trajectories (core/lanedetect.py), as lanes with a centre line and both edges.
+    Computed on request from the overlay (well under a second for a few minutes of video)."""
+    from core.lanedetect import detect
+    from services.roadsections import _frames
+    d = _overlay_dir(cam, None)
+    try:
+        index = json.loads((d / "index.json").read_bytes())
+    except (OSError, ValueError):
+        raise HTTPException(404, "process the video first")
+    return detect(index, _frames(d, index.get("chunks", [])))
 
 
 def _merge_stream_secrets(stored: dict, body: dict) -> dict:
@@ -424,6 +523,7 @@ def _merge_stream_secrets(stored: dict, body: dict) -> dict:
 def delete_camera(cam: str):
     row = _cam_or_404(cam)
     jobs.stop(cam)
+    cancel_export(cam)
     store.clear_camera_data(cam)
     with store.connect() as c:
         c.execute("DELETE FROM cameras WHERE id=%s", (cam,))
@@ -534,6 +634,17 @@ def geometry(cam: str, body: dict):
     out = {"mode": vt.source, "note": vt.describe()}
     if getattr(vt, "report", None):
         out["report"] = vt.report
+    try:                                   # scale at the picture centre: default lane width (3.5 m)
+        meta = _cam_or_404(cam).get("meta") or {}
+        W, H = float(meta.get("width") or 1920), float(meta.get("height") or 1080)
+        if getattr(vt, "dynamic", False):
+            vt.set_time(float(cfg.source.start_s or 0.0) + 0.5)
+        g = vt.to_world([[W / 2 - 50, H / 2], [W / 2 + 50, H / 2]])
+        d = float(((g[0] - g[1]) ** 2).sum() ** 0.5)
+        if d == d and d > 0:
+            out["px_per_m"] = round(100.0 / d, 3)
+    except Exception:
+        pass
     return out
 
 
@@ -670,6 +781,112 @@ def overlay_chunk(cam: str, name: str, session: str | None = None):
                     headers={"Content-Encoding": "gzip", "Cache-Control": "no-cache"})
 
 
+# "Road density" layer (services/roadsections.py): written by the worker; built on request for
+# runs processed before this feature (from their overlay data: nothing is detected again)
+_SECTION_BUILDS: dict[str, subprocess.Popen] = {}
+
+
+@app.get("/api/cameras/{cam}/overlay/sections", dependencies=auth)
+def overlay_sections(cam: str, session: str | None = None):
+    p = _overlay_dir(cam, session) / "sections.json"
+    if not p.exists():
+        proc = _SECTION_BUILDS.get(f"{cam}/{session}")
+        building = proc is not None and proc.poll() is None
+        raise HTTPException(404, "road density is being built" if building else "no road density yet")
+    return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+_HEAT_RE = re.compile(r"^heat_e\d+\.bin\.gz$")
+
+
+@app.get("/api/cameras/{cam}/overlay/heat", dependencies=auth)
+def overlay_heat(cam: str, session: str | None = None):
+    p = _overlay_dir(cam, session) / "heat.json"
+    if not p.exists():
+        raise HTTPException(404, "no heatmap yet")
+    return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/cameras/{cam}/overlay/heat/{name}", dependencies=auth)
+def overlay_heat_file(cam: str, name: str, session: str | None = None):
+    if not _HEAT_RE.match(name):
+        raise HTTPException(400, "bad heatmap file name")
+    p = _overlay_dir(cam, session) / name
+    if not p.exists():
+        raise HTTPException(404, "heatmap not ready")
+    return Response(p.read_bytes(), media_type="application/octet-stream",
+                    headers={"Content-Encoding": "gzip", "Cache-Control": "no-cache"})
+
+
+@app.get("/api/cameras/{cam}/overlay/flight", dependencies=auth)
+def overlay_flight(cam: str, session: str | None = None):
+    p = _overlay_dir(cam, session) / "flight.json"
+    if not p.exists():
+        raise HTTPException(404, "no flight map yet")
+    return Response(p.read_bytes(), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/flights", dependencies=auth)
+def flights():
+    """Every processed video with a flight map: the overview page's data (summaries only)."""
+    out = []
+    with store.connect() as conn:
+        rows = conn.execute("SELECT id, name FROM cameras ORDER BY id").fetchall()
+    for r in rows:
+        cam, name = r["id"], r["name"]
+        p = ROOT / "out" / cam / "overlay" / "flight.json"
+        if not p.exists():
+            continue
+        try:
+            s = json.loads(p.read_bytes()).get("summary") or {}
+        except ValueError:
+            continue
+        out.append({"camera_id": cam, **s, "name": name or s.get("name") or cam})
+    return out
+
+
+@app.get("/api/reports", dependencies=auth)
+def reports(period: str = "week", date: str | None = None, location: str | None = None):
+    """Daily / weekly / monthly traffic report of the drone flights, compared with the period
+    before (services/reports.py). date: any day of the period (YYYY-MM-DD; default: the latest
+    flight); location: a place key from the response's "locations" (default: all places)."""
+    from services.reports import build_report
+    if period not in ("day", "week", "month"):
+        raise HTTPException(400, "period must be day, week or month")
+    try:
+        return build_report(period, date, location)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/cameras/{cam}/overlay/sections/build", dependencies=auth, status_code=202)
+def build_sections(cam: str, session: str | None = None):
+    row = _cam_or_404(cam)
+    ov = _overlay_dir(cam, session)
+    if not (ov / "index.json").exists():
+        raise HTTPException(404, "no results yet: process the video first")
+    key = f"{cam}/{session}"
+    proc = _SECTION_BUILDS.get(key)
+    if proc is not None and proc.poll() is None:
+        return {"state": "running"}
+    from services.worker import heat_kw
+    try:
+        cc = CameraCfg.model_validate(row["config"])
+        pc, slow, hk = cc.paths, cc.events.congestion_speed_kmh, {**heat_kw(cc), "camera_id": cam}
+    except Exception:
+        from core.config import PathsCfg
+        pc, slow, hk = PathsCfg(), 10.0, {}
+    log_f = open(ROOT / "out" / "logs" / f"{cam}_sections.log", "wb")
+    _SECTION_BUILDS[key] = subprocess.Popen(
+        [sys.executable, "-m", "services.roadsections", str(ov), "--bands", *(f"{b:g}" for b in pc.bands),
+         "--slice-m", f"{pc.slice_m:g}", "--min-tracks", str(pc.min_tracks), "--slow-kmh", f"{slow:g}",
+         "--min-share", f"{getattr(pc, 'min_share', 0.05):g}", "--flight", cam,
+         "--heat", json.dumps(hk)],
+        cwd=ROOT, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+    log_f.close()
+    return {"state": "running"}
+
+
 @app.get("/api/cameras/{cam}/video", dependencies=auth)
 def burned_in_video(cam: str):
     """Offline QA video, only present if the worker ran with --burn-in."""
@@ -688,6 +905,124 @@ def source_video(cam: str):
     if not p.exists():
         raise HTTPException(404, "source video missing")
     return FileResponse(p, media_type="video/mp4")
+
+
+# --------------------------------------------------------------------------- server-side export
+# The dashboard builds annotated downloads in the browser (WebCodecs), which browsers only
+# allow on https:// or localhost. Opened as http://<lan-ip>:8610 it asks for this instead:
+# services/render.py draws the stored overlay onto the original video in a separate process.
+_EXPORTS: dict[str, subprocess.Popen] = {}
+EXPORT_MAX = int(os.getenv("EXPORT_MAX_PARALLEL", "2"))
+_LAYER_KEYS = ("boxes", "labels", "speed", "traces", "lines", "zones", "panel", "jams", "overOnly", "sections",
+               "heat", "paths", "pedTrails", "banner", "lanes", "laneFill")
+
+
+class ExportBody(BaseModel):
+    speed: float = 1.0
+    layers: dict = {}
+
+
+def _export_dir(cam: str) -> Path:
+    return ROOT / "out" / cam / "exports"
+
+
+def _export_status(cam: str) -> dict:
+    st = read_json(_export_dir(cam) / "status.json")
+    if st is None:
+        return {"state": "none"}
+    if st.get("state") == "running":
+        proc = _EXPORTS.get(cam)
+        alive = proc.poll() is None if proc is not None else _pid_alive(st.get("pid"))
+        if not alive:
+            st = {**st, "state": "failed", "error": st.get("error") or "the export stopped unexpectedly"}
+    return st
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+@app.post("/api/cameras/{cam}/export", dependencies=auth)
+def start_export(cam: str, b: ExportBody):
+    row = _cam_or_404(cam)
+    if _is_live(row):
+        raise HTTPException(400, "downloads of live recordings are not available yet")
+    if not 0.1 <= b.speed <= 16:
+        raise HTTPException(422, "speed must be between 0.1 and 16")
+    ov = _overlay_dir(cam)
+    if not (ov / "index.json").exists():
+        raise HTTPException(404, "no results yet: process the video first")
+    src = _video_path(row)
+    if not src.exists():
+        raise HTTPException(404, "source video missing")
+    if _export_status(cam).get("state") == "running":
+        raise HTTPException(409, "a download is already being prepared for this video")
+    if sum(1 for p in _EXPORTS.values() if p.poll() is None) >= EXPORT_MAX:
+        raise HTTPException(429, "the server is busy preparing other downloads: try again in a minute")
+    pct, (_, crit) = retention.disk_pct(ROOT), retention.disk_limits()
+    if pct >= crit:
+        raise HTTPException(507, f"disk is {pct:.0f} % full (limit {crit:.0f} %): free space first")
+    layers = {k: bool(b.layers[k]) for k in _LAYER_KEYS if k in b.layers}
+    layers["hidden"] = [str(c) for c in (b.layers.get("hidden") or [])][:50]
+    so = b.layers.get("sectionsOpts") if isinstance(b.layers.get("sectionsOpts"), dict) else {}
+    try:
+        layers["sectionsOpts"] = {
+            "badge": so.get("badge") if so.get("badge") in ("total", "now", "both", "off") else "total",
+            "window": min(10.0, max(0.0, float(so.get("window", 2.0)))),
+            "opacity": min(1.0, max(0.1, float(so.get("opacity", 0.3))))}
+        layers["colorBy"] = "density"
+        layers["trailS"] = min(10.0, max(0.5, float(b.layers.get("trailS", 3.0))))
+        layers["heatStyle"] = "smooth" if b.layers.get("heatStyle") == "smooth" else "cells"
+        layers["heatOpacity"] = min(1.0, max(0.1, float(b.layers.get("heatOpacity", 0.85))))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "bad road density options")
+    d = _export_dir(cam)
+    d.mkdir(parents=True, exist_ok=True)
+    for old in d.glob("*.mp4"):                       # keep only the latest download per video
+        old.unlink(missing_ok=True)
+    out, status = d / f"annotated_{b.speed:g}x.mp4", d / "status.json"
+    status.write_text(json.dumps({"state": "running", "frac": 0.0, "speed": b.speed, "file": out.name}))
+    log_f = open(ROOT / "out" / "logs" / f"{cam}_export.log", "wb")
+    _EXPORTS[cam] = subprocess.Popen(
+        [sys.executable, "-m", "services.render", "--src", str(src), "--overlay", str(ov), "--out", str(out),
+         "--status", str(status), "--speed", f"{b.speed:g}", "--layers", json.dumps(layers),
+         "--title", str(row.get("name") or cam)],
+        cwd=ROOT, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+    log_f.close()
+    return _export_status(cam)
+
+
+@app.get("/api/cameras/{cam}/export", dependencies=auth)
+def export_status(cam: str):
+    _cam_or_404(cam)
+    return _export_status(cam)
+
+
+@app.delete("/api/cameras/{cam}/export", dependencies=auth)
+def cancel_export(cam: str):
+    _cam_or_404(cam)
+    proc = _EXPORTS.pop(cam, None)
+    st = read_json(_export_dir(cam) / "status.json") or {}
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+    elif st.get("state") == "running" and _pid_alive(st.get("pid")):
+        os.kill(int(st["pid"]), 15)
+    return {"ok": True}
+
+
+@app.get("/api/cameras/{cam}/export/file", dependencies=auth)
+def export_file(cam: str):
+    row = _cam_or_404(cam)
+    st = _export_status(cam)
+    p = _export_dir(cam) / str(st.get("file", ""))
+    if st.get("state") != "done" or not p.is_file() or p.parent != _export_dir(cam):
+        raise HTTPException(404, "no finished download: prepare it first")
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", row.get("name") or "") or cam
+    return FileResponse(p, media_type="video/mp4", filename=f"{stem}_annotated_{st.get('speed', 1):g}x.mp4")
 
 
 @app.get("/api/files", dependencies=auth)

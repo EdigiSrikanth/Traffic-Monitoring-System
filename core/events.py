@@ -4,8 +4,10 @@ overspeed      track median > limit + tolerance (decided when the track ends;
                the crop is captured at the moment of its highest live speed)
 wrong_way      crossing a line in its forbidden direction
 stopped        speed < stopped_speed for > stopped_seconds outside stop_allowed zones
-congestion     line congestion index > threshold for N consecutive bins
-pedestrian     person anchor in a carriageway zone and not in a crossing zone
+congestion     area-based with LOW/MEDIUM/HIGH levels (core/congestion.py); the old rule
+               (line congestion index > threshold for N bins) only if congestion_lines_alert
+pedestrian     person anchor in a carriageway zone and not in a crossing zone (drawn zones), or
+               automatically: standing in / walking along the road learned from traffic
 health         frozen image
 daynight       state change (emitted by the worker)
 """
@@ -13,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import math
 
 import cv2
 import numpy as np
@@ -165,6 +169,8 @@ class EventEngine:
 
     def on_bin(self, line_rows, ts: float) -> list[Event]:
         out = []
+        if not getattr(self.cfg, "congestion_lines_alert", True):
+            return out
         per_line: dict[str, float] = {}
         sms: dict[str, float | None] = {}             # average speed of the worse direction
         for r in line_rows:
@@ -184,4 +190,70 @@ class EventEngine:
             else:
                 self.cong_run[line] = 0
                 self.cong_active.discard(line)
+        return out
+
+
+class AutoPedestrians:
+    """Pedestrian alerts without drawn zones. A person whose feet are on the road learned from
+    traffic (core/roadmap.RoadMap) for `ped_auto_s` seconds raises one alert if, over that time,
+    they were standing (moved < 0.5 body heights) or walking along the traffic (within 30 deg of
+    the road's direction there). People crossing the road raise nothing. One alert per person:
+    per track, and a new track where a person was just alerted (ID switch) is the same person."""
+
+    ALONG_DEG, STAND_HEIGHTS, SAME_PLACE_S = 30.0, 0.5, 30.0
+
+    def __init__(self, cfg, engine: EventEngine):
+        self.cfg, self.engine = cfg, engine
+        self.on_since: dict[int, float] = {}
+        self.recent: list[tuple[float, float, float, float]] = []     # ts, x, y, height
+
+    def reset(self):
+        self.on_since.clear()
+        self.recent.clear()
+
+    def update(self, img, det, ts: float, persons: np.ndarray, anchors, road, hist,
+               excluded: np.ndarray) -> list[Event]:
+        if not (self.cfg.enabled and self.cfg.ped_auto) or road is None or not road.ready:
+            return []
+        out = []
+        win = self.cfg.ped_auto_s
+        idx = np.nonzero(persons & ~excluded)[0]
+        on = road.on_road(anchors[idx]) if len(idx) else np.zeros(0, bool)
+        here = set()
+        for i, ok in zip(idx, on):
+            tid = int(det.tracker_id[i])
+            if not ok or tid in self.engine.ped_fired:
+                continue
+            here.add(tid)
+            t0 = self.on_since.setdefault(tid, ts)
+            if ts - t0 < win:
+                continue
+            w = hist.window(tid, win, ts)
+            if w is None:
+                continue
+            dx, dy, dt, _ = w
+            x1, y1, x2, y2 = det.xyxy[i]
+            hgt = max(1.0, float(y2 - y1))
+            how = None
+            if math.hypot(dx, dy) < self.STAND_HEIGHTS * hgt:
+                how = "standing on the road"
+            else:
+                axis = road.axis_at(anchors[i])
+                if axis is not None:
+                    d = abs((math.atan2(dy, dx) - axis + math.pi / 2) % math.pi - math.pi / 2)
+                    if math.degrees(d) <= self.ALONG_DEG:
+                        how = "walking along the road"
+            if how is None:
+                continue
+            ax, ay = anchors[i]
+            self.recent = [r for r in self.recent if ts - r[0] < self.SAME_PLACE_S]
+            self.engine.ped_fired.add(tid)
+            if any(math.hypot(ax - r[1], ay - r[2]) < 1.5 * max(hgt, r[3]) for r in self.recent):
+                continue                                  # same person, new ID
+            self.recent.append((ts, float(ax), float(ay), hgt))
+            out.append(Event(ts, "pedestrian_on_carriageway", tid, "warning", {
+                "how": how, "source": "auto", "seconds": round(ts - t0, 1),
+                "snapshot": self.engine._snap(crop(img, det.xyxy[i]), f"ped_{tid}_{ts:.1f}")}))
+        for tid in [t for t in self.on_since if t not in here]:
+            self.on_since.pop(tid, None)                  # left the road: the clock restarts
         return out

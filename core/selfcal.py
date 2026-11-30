@@ -146,3 +146,139 @@ def reference_scale(T: TelemetryTransformer, points, length_m: float, t: float) 
     if not np.isfinite(measured) or measured <= 0:
         raise ValueError("reference points are not on visible ground")
     return length_m / measured
+
+
+# ---- scale check from vehicle sizes ------------------------------------------------------
+# Each vehicle is a box of known size (length, width, height in m) standing on the road. With its
+# driving direction known (from its motion between two frames 0.4 s apart), the camera geometry
+# predicts the image box it must fill; the height scale is what makes prediction and detection
+# agree. (The old check compared the longer box side with the vehicle LENGTH; in oblique views
+# most cars drive towards / away from the camera and show their width plus a foreshortened
+# length, so they looked 1.5-2x too small and the height came out 1.5-2x too high.)
+VEHICLE_BOX_M = {"car": (4.2, 1.75, 1.55), "auto_rickshaw": (2.7, 1.4, 1.75), "motorcycle": (2.0, 0.75, 1.45)}
+VEHICLE_LENGTH_M = {k: v[0] for k, v in VEHICLE_BOX_M.items()}
+
+
+def _cuboid_box(T: TelemetryTransformer, centre_en, heading_deg: float, dims) -> tuple[float, float] | None:
+    """Image (width, height) in px of a vehicle box standing on the road at `centre_en`."""
+    L, W, Hh = dims
+    d = np.array([math.sin(math.radians(heading_deg)), math.cos(math.radians(heading_deg))])
+    q = np.array([d[1], -d[0]])
+    c = np.asarray(centre_en, float)
+    base = [c + d * a * L / 2 + q * b * W / 2 for a in (-1, 1) for b in (-1, 1)]
+    pts = np.array([[p[0], p[1], z] for p in base for z in (0.0, Hh)])
+    px = T.to_image3(pts)
+    if not np.isfinite(px).all():
+        return None
+    return float(np.ptp(px[:, 0])), float(np.ptp(px[:, 1]))
+
+
+def _footprint_centre(T: TelemetryTransformer, box, dims) -> np.ndarray:
+    from drone_geoloc import contact_fraction
+    x1, y1, x2, y2 = box
+    dep = math.degrees(T.alpha + math.atan((y2 - T.cy) / T.f))
+    f = contact_fraction(dep, 0.5 * (dims[0] + dims[1]), dims[2])
+    return T.to_world([[0.5 * (x1 + x2), y2 - f * (y2 - y1)]])[0]
+
+
+def _box_scale(T, box, heading_deg, dims) -> float | None:
+    """true / assumed height scale from one vehicle: a box of the real size at the true height
+    looks like a box `1/s` the size at the assumed height (similar triangles about the camera)."""
+    ow, oh = box[2] - box[0], box[3] - box[1]
+    s = 1.0
+    for _ in range(3):                                  # size and footprint depend a little on s
+        dd = tuple(x / s for x in dims)
+        c = _footprint_centre(T, box, dd)
+        if not np.isfinite(c).all():
+            return None
+        pr = _cuboid_box(T, c, heading_deg, dd)
+        if pr is None or pr[0] <= 0 or pr[1] <= 0:
+            return None
+        s *= (pr[0] + pr[1]) / (ow + oh)
+        if not (0.05 < s < 20):
+            return None
+    return s
+
+
+def _match(a_boxes, a_cls, b_boxes, b_cls):
+    """Pairs (i, j): the same vehicle in two nearby frames (same class, nearest centre, close)."""
+    if not len(a_boxes) or not len(b_boxes):
+        return []
+    ca = np.column_stack([(a_boxes[:, 0] + a_boxes[:, 2]) / 2, (a_boxes[:, 1] + a_boxes[:, 3]) / 2])
+    cb = np.column_stack([(b_boxes[:, 0] + b_boxes[:, 2]) / 2, (b_boxes[:, 1] + b_boxes[:, 3]) / 2])
+    d = np.hypot(*(ca[:, None, :] - cb[None, :, :]).transpose(2, 0, 1))
+    size = np.maximum(a_boxes[:, 2] - a_boxes[:, 0], a_boxes[:, 3] - a_boxes[:, 1])
+    out, used = [], set()
+    for i in np.argsort(d.min(1)):
+        j = int(np.argmin(d[i]))
+        if j in used or a_cls[i] != b_cls[j] or d[i, j] > 1.5 * size[i]:
+            continue
+        if np.sum(d[:, j] < d[i, j]) > 0:              # another vehicle is closer to it: ambiguous
+            continue
+        used.add(j)
+        out.append((int(i), j))
+    return out
+
+
+def vehicle_size_scale(uri: str, T: TelemetryTransformer, detector, t0: float = 0.0,
+                       t1: float | None = None, n_frames: int = 24, use_cache: bool = True,
+                       gap_s: float = 0.4) -> dict | None:
+    """When the height above the road cannot be measured (the drone hovers), check the scale
+    against the size of the vehicles in the video. Returns {'ratio': true / assumed height,
+    'n': vehicles, 'iqr': [p25, p75], 'median_m': {class: apparent length}} or None (too few
+    moving vehicles). Cached per video, so the API's geometry views use the same scale."""
+    cache = CACHE_DIR / f"{_cache_key(uri)}_size_cuboid.json"
+    if use_cache and cache.exists():
+        return json.loads(cache.read_text()) or None
+    if detector is None:
+        return None
+    cap = cv2.VideoCapture(uri)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    n_all = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    end = min(t1 if t1 is not None else 1e9, n_all / fps if n_all else t0 + 60.0, t0 + 120.0)
+    gap_f = max(1, int(round(gap_s * fps)))
+
+    def grab(frame):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ok, img = cap.read()
+        return img if ok else None
+
+    scales, lengths = [], {}
+    for ts in np.linspace(t0, max(t0, end - gap_s - 0.1), n_frames):
+        fa = int(ts * fps)
+        ia, ib = grab(fa), grab(fa + gap_f)
+        if ia is None or ib is None:
+            continue
+        h, w = ia.shape[:2]
+        da, db = detector([ia])[0], detector([ib])[0]
+        na = np.array([str(c) for c in da.data.get("class_name", [])], dtype=object)
+        nb = np.array([str(c) for c in db.data.get("class_name", [])], dtype=object)
+        xa, xb = np.asarray(da.xyxy, float).reshape(-1, 4), np.asarray(db.xyxy, float).reshape(-1, 4)
+        for i, j in _match(xa, na, xb, nb):
+            dims = VEHICLE_BOX_M.get(na[i])
+            box = xa[i]
+            if dims is None or box[0] <= 2 or box[1] <= 2 or box[2] >= w - 3 or box[3] >= h - 3:
+                continue                                       # cut by the frame edge
+            T.set_time(fa / fps)
+            pa = _footprint_centre(T, box, dims)
+            T.set_time((fa + gap_f) / fps)
+            pb = _footprint_centre(T, xb[j], dims)
+            mv = pb - pa
+            move_px = np.hypot((xb[j, 0] + xb[j, 2] - box[0] - box[2]) / 2, (xb[j, 1] + xb[j, 3] - box[1] - box[3]) / 2)
+            if not np.isfinite(mv).all() or move_px < max(3.0, 0.12 * (box[2] - box[0])):
+                continue                                       # parked: driving direction unknown
+            T.set_time(fa / fps)
+            s = _box_scale(T, box, math.degrees(math.atan2(mv[0], mv[1])), dims)
+            if s is not None:
+                scales.append(s)
+                lengths.setdefault(na[i], []).append(dims[0] / s)
+    cap.release()
+    result = None
+    if len(scales) >= 12:
+        sc = np.asarray(scales)
+        result = {"ratio": round(float(np.median(sc)), 4), "n": len(sc), "method": "vehicle boxes (direction-aware)",
+                  "iqr": [round(float(x), 3) for x in np.percentile(sc, [25, 75])],
+                  "median_m": {k: round(float(np.median(v)), 2) for k, v in lengths.items()}}
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(result))
+    return result
